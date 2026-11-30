@@ -167,11 +167,14 @@ pub unsafe fn pc_build(list: *mut crate::object::Header, n: u32, descs: usize, r
         .flatten()
     });
     let Ok(Some(out)) = outcome else { return false };
-    for r in out.refused.iter().take(4) {
+    for r in out.refused.iter() {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Relaxed) < 16 {
             crate::warn(format_args!("rt: a description not built on the PC: {r}"));
         }
+        let tail = r.rsplit(": ").next().unwrap_or(r);
+        let key: String = tail.split_whitespace().map(|w| if w.chars().any(|c| c.is_ascii_digit()) { "#" } else { w }).collect::<Vec<_>>().join(" ");
+        *REFUSED.lock().unwrap().entry(key).or_default() += 1;
     }
     for w in out.writes {
         crate::list::push(list, crate::sched::Op::ReadBack { from: w.from, bytes: w.bytes, dst: w.title_dst });
@@ -206,6 +209,41 @@ pub fn pc_tlas(console_va: u64) -> Option<u64> {
     let g = PC.lock().unwrap();
     let pc = g.as_ref()?.as_ref().ok()?;
     pc.builder.lookup(console_va).filter(|a| a.kind == crate::rtpc::Kind::Top).map(|a| a.gpu_va)
+}
+
+pub const RETIRE_FRAMES: u64 = 16;
+
+pub fn presented(n: u64) {
+    if !pc_builds_on() {
+        return;
+    }
+    let mut g = PC.lock().unwrap();
+    let Some(Ok(pc)) = g.as_mut() else { return };
+    pc.builder.seal(n);
+    let freed = pc.builder.release(n, RETIRE_FRAMES, crate::sched::marks, |m| crate::sched::reached(m));
+    if n % 300 == 0 || freed > 0 && FREED_SAID.fetch_add(1, Relaxed) < 4 {
+        crate::warn(format_args!("rt: frame {n}: {freed} retired stages of PC ray-tracing storage freed now; {} retired items still held; {} acceleration-structure views bound for ray queries so far", pc.builder.retired_count(), BOUND.load(Relaxed)));
+    }
+    if n % 300 == 0 {
+        let st = pc.builder.stats;
+        let mut why: Vec<(String, u64)> = REFUSED.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
+        why.sort_by(|a, b| b.1.cmp(&a.1));
+        why.truncate(4);
+        crate::warn(format_args!(
+            "rt: PC builder so far: {} builds, {} updates in place, {} rebuilt for an update, {} grown, {} copies, {} refused (most: {why:?}); structures {} MB in {} MB of pools + {} MB own buffers, scratch {} MB",
+            st.builds, st.updates, st.rebuilt_for_update, st.grown, st.copies, st.refused, st.as_bytes >> 20, st.pool_bytes >> 20, st.own_bytes >> 20, st.scratch_bytes >> 20
+        ));
+    }
+}
+
+static FREED_SAID: AtomicU64 = AtomicU64::new(0);
+
+static REFUSED: Mutex<std::collections::BTreeMap<String, u64>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub static BOUND: AtomicU64 = AtomicU64::new(0);
+
+pub fn bound() {
+    BOUND.fetch_add(1, Relaxed);
 }
 
 pub fn pc_gpu_done() {

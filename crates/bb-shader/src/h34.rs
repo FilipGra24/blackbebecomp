@@ -253,7 +253,7 @@ mod tests {
         let Some(r) = corpus_with("018052", words) else { return };
         let h = r.unwrap();
         compiles("018052", &h);
-        let e = super::without(|| crate::translate::h57::without(|| corpus_with("018052", words))).unwrap().unwrap_err();
+        let e = super::without(|| crate::translate::h57::without(|| crate::translate::h113::without(|| corpus_with("018052", words)))).unwrap().unwrap_err();
         assert!(e.contains("+0xfc0 S_CSELECT_B32") && e.contains("SCC of a lane mask that differs between threads is read"), "{e}");
     }
 

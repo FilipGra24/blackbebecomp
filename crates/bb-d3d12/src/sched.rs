@@ -64,7 +64,7 @@ pub fn start_on(name: &str, queue: ID3D12CommandQueue, pc: &windows::Win32::Grap
     let fence: ID3D12Fence = unsafe { pc.CreateFence(0, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) }.expect("a PC fence");
     let watch = {
         let mut all = WATCHES.lock().unwrap();
-        let w = Arc::new(Watch { name: format!("{name} #{}", all.len()), fence: fence.clone(), worker: Mutex::new(WorkerNow::Idle), pending: Mutex::new(std::collections::VecDeque::new()), completer_since: Mutex::new(None), gpu_waits: Mutex::new(Vec::new()), submitted: Mutex::new(std::collections::VecDeque::new()) });
+        let w = Arc::new(Watch { name: format!("{name} #{}", all.len()), fence: fence.clone(), worker: Mutex::new(WorkerNow::Idle), pending: Mutex::new(std::collections::VecDeque::new()), completer_since: Mutex::new(None), gpu_waits: Mutex::new(Vec::new()), submitted: Mutex::new(std::collections::VecDeque::new()), signalled: std::sync::atomic::AtomicU64::new(0) });
         all.push(w.clone());
         w
     };
@@ -83,6 +83,15 @@ pub struct Watch {
     completer_since: Mutex<Option<std::time::Instant>>,
     gpu_waits: Mutex<Vec<(ID3D12Fence, u64)>>,
     submitted: Mutex<std::collections::VecDeque<(u64, usize, std::time::Instant)>>,
+    signalled: std::sync::atomic::AtomicU64,
+}
+
+pub fn marks() -> Vec<(ID3D12Fence, u64)> {
+    WATCHES.lock().unwrap().iter().map(|w| (w.fence.clone(), w.signalled.load(std::sync::atomic::Ordering::Acquire))).collect()
+}
+
+pub fn reached(marks: &[(ID3D12Fence, u64)]) -> bool {
+    marks.iter().all(|(f, v)| unsafe { f.GetCompletedValue() } >= *v)
 }
 
 static CONTENT: Mutex<Option<(std::collections::HashMap<usize, Vec<PieceOp>>, std::collections::VecDeque<usize>)>> = Mutex::new(None);
@@ -804,6 +813,7 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
             crate::diagnose::removed_after(&format!("ExecuteCommandLists of {} title lists", pending.len()));
             *submitted += 1;
             let _ = unsafe { queue.Signal(&fence, *submitted) };
+            watch.signalled.store(*submitted, std::sync::atomic::Ordering::Release);
             if let (Some(s), Some(k)) = (st.as_mut(), pair) {
                 s.submitted(k, *submitted);
             }
@@ -823,6 +833,7 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
     let mark = |submitted: &mut u64| {
         *submitted += 1;
         let _ = unsafe { queue.Signal(&fence, *submitted) };
+        watch.signalled.store(*submitted, std::sync::atomic::Ordering::Release);
         *submitted
     };
     let drain = |submitted: &mut u64| {

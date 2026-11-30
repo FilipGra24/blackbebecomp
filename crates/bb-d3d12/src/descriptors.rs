@@ -160,6 +160,12 @@ fn make_pending_srv(number: u64) {
         let pc = crate::resource::pc_resource(resource);
         let mut d = desc.as_ref().copied();
         let mut ok = true;
+        if let Some(v) = d.as_mut().filter(|v| v.ViewDimension.0 == 11) {
+            v.Anonymous.RaytracingAccelerationStructure.Location = 0;
+            crate::device::state(device).pc.CreateShaderResourceView(None, Some(v as *const _), handle);
+            note_made(KIND_SRV, number, Made { dim: 11, null: true, srv: None, uav: None, resource: None });
+            return;
+        }
         if let Some(v) = d.as_mut() {
             let res = pc.as_ref().map(|r| r.GetDesc().Format.0 as u32).unwrap_or(0);
             let mut f = crate::formats::view_format(v.Format.0 as u32, res);
@@ -732,6 +738,13 @@ fn keep_view_desc(kind: u32, number: u64, resource: *mut Header, desc: Option<Vi
 
 pub fn view_desc(kind: u32, number: u64) -> Option<(usize, Option<ViewDesc>)> {
     VIEW_DESCS.lock().unwrap().as_ref().and_then(|m| m.get(&(kind, number)).copied())
+}
+
+pub fn accel_struct_location(number: u64) -> Option<u64> {
+    match view_desc(KIND_SRV, number)? {
+        (_, Some(ViewDesc::Srv(d))) if d.ViewDimension.0 == 11 => Some(unsafe { d.Anonymous.RaytracingAccelerationStructure.Location }),
+        _ => None,
+    }
 }
 
 static BUFFER_VIEWS: Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());

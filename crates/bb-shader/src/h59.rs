@@ -1,7 +1,7 @@
 
 use super::h58::{self, Region, Shape, Tlas};
 use crate::decode::{Format, Instr, Operand};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub const V: u32 = 256;
 pub const SCC: u32 = 999;
@@ -36,9 +36,11 @@ pub struct Walk {
     pub status_regs: Vec<u32>,
     pub getters: Vec<(usize, u32, &'static str)>,
     pub after_skip: BTreeSet<usize>,
+    pub front_min: Option<u32>,
+    pub lambda: Option<super::h116::Lambda>,
 }
 
-fn op_reg(o: Operand) -> Option<u32> {
+pub(super) fn op_reg(o: Operand) -> Option<u32> {
     match o {
         Operand::Sgpr(n) => Some(n as u32),
         Operand::VccLo => Some(106),
@@ -129,17 +131,35 @@ pub fn reads(i: &Instr, wave32: bool) -> Vec<u32> {
         }
         Format::Vop1 | Format::Vop2 | Format::Vopc => {
             let s0 = i.bits(8, 0);
-            if matches!(s0, 233 | 234 | 249 | 250) {
-                let x = i.words.get(1).copied().unwrap_or(0) & 0xff;
+            let w1 = i.words.get(1).copied().unwrap_or(0);
+            let sdwa = s0 == 249;
+            if matches!(s0, 233 | 234 | 249 | 250) && !precise() {
+                let x = w1 & 0xff;
                 r.extend([V + x, x.min(105)]);
+            } else if matches!(s0, 233 | 234 | 249 | 250) {
+                let x = w1 & 0xff;
+                if sdwa && w1 >> 23 & 1 == 1 {
+                    if x < 106 {
+                        r.push(x);
+                    }
+                } else {
+                    r.push(V + x);
+                }
             } else {
                 add(i.src(8, 0), w, &mut r);
             }
             if i.format != Format::Vop1 {
-                let v1 = V + i.bits(16, 9);
-                r.push(v1);
-                if w {
-                    r.push(v1 + 1);
+                if sdwa && w1 >> 31 & 1 == 1 && precise() {
+                    let x = i.bits(16, 9) & 0xff;
+                    if x < 106 {
+                        r.push(x);
+                    }
+                } else {
+                    let v1 = V + i.bits(16, 9);
+                    r.push(v1);
+                    if w {
+                        r.push(v1 + 1);
+                    }
                 }
             }
             if n.contains("CNDMASK") || n.contains("_CI_") || n.contains("CO_CI") || n.contains("SUBB") || n.contains("ADDC") {
@@ -233,6 +253,7 @@ pub fn reads(i: &Instr, wave32: bool) -> Vec<u32> {
 
 thread_local! {
     static W32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PRECISE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn writes(i: &Instr) -> Option<Vec<u32>> {
@@ -258,9 +279,18 @@ pub fn writes(i: &Instr) -> Option<Vec<u32>> {
         return Some(r);
     }
     if i.format == Format::Vopc && !i.name.starts_with("V_CMPX") {
-        r.push(106);
+        let d = if precise() { vopc_dst(i) } else { 106 };
+        r.push(d);
         if !W32.with(|w| w.get()) {
-            r.push(107);
+            r.push(d + 1);
+        }
+        return Some(r);
+    }
+    if i.format == Format::Vop3a && super::h116::co_ci(i.name) && precise() {
+        let d = i.bits(14, 8);
+        r.extend([V + i.bits(7, 0), d]);
+        if !W32.with(|w| w.get()) {
+            r.push(d + 1);
         }
         return Some(r);
     }
@@ -340,10 +370,11 @@ pub(super) fn kills(i: &Instr, wave32: bool) -> Vec<u32> {
             (d..d + c).collect()
         }
         Format::Vopc if !n.starts_with("V_CMPX") => {
+            let d = if precise() { vopc_dst(i) } else { 106 };
             if wave32 {
-                vec![106]
+                vec![d]
             } else {
-                vec![106, 107]
+                vec![d, d + 1]
             }
         }
         Format::Vop3a if i.op < 256 && !n.starts_with("V_CMPX") => {
@@ -366,16 +397,25 @@ pub(super) fn kills(i: &Instr, wave32: bool) -> Vec<u32> {
     }
 }
 
-fn is_branch(n: &str) -> bool {
+fn vopc_dst(i: &Instr) -> u32 {
+    let w1 = i.words.get(1).copied().unwrap_or(0);
+    if i.bits(8, 0) == 249 && w1 >> 15 & 1 == 1 {
+        (w1 >> 8) & 0x7f
+    } else {
+        106
+    }
+}
+
+pub(super) fn is_branch(n: &str) -> bool {
     n == "S_BRANCH" || n.starts_with("S_CBRANCH_")
 }
 
-fn branch_target(code: &[Instr], i: &Instr) -> Option<usize> {
+pub(super) fn branch_target(code: &[Instr], i: &Instr) -> Option<usize> {
     let at = i.at as i64 + 4 + ((i.bits(15, 0) as u16) as i16 as i64) * 4;
     code.binary_search_by_key(&(at as usize), |c| c.at).ok().or((at as usize == code.last().map_or(0, |l| l.at + 4 * l.words.len())).then_some(code.len()))
 }
 
-fn live_after(code: &[Instr], exit: usize, start: usize, wave32: bool) -> (Vec<(u32, usize)>, HashSet<u32>) {
+fn live_after(code: &[Instr], exit: usize, start: usize, wave32: bool) -> (Vec<(u32, usize)>, HashSet<u32>, Vec<(u32, usize)>) {
     let targets: HashSet<usize> = code.iter().filter(|c| is_branch(c.name)).filter_map(|c| branch_target(code, c)).collect();
     let mut killed: HashSet<u32> = HashSet::new();
     let mut vkilled: HashSet<u32> = HashSet::new();
@@ -387,7 +427,7 @@ fn live_after(code: &[Instr], exit: usize, start: usize, wave32: bool) -> (Vec<(
         }
         let i = &code[k];
         if i.name == "S_ENDPGM" || i.name == "S_CODE_END" {
-            return (first, HashSet::new());
+            return (first, HashSet::new(), Vec::new());
         }
         for r in reads(i, wave32) {
             if !killed.contains(&r) && !(r >= V && r < SCC && vkilled.contains(&r)) {
@@ -424,13 +464,117 @@ fn live_after(code: &[Instr], exit: usize, start: usize, wave32: bool) -> (Vec<(
         let _ = j;
     }
     let _ = start;
-    for c in &code[from.min(code.len())..] {
-        later.extend(reads(c, wave32));
+    let straight = exit..k;
+    let mut later_at = Vec::new();
+    let (mut bk, mut bvk): (HashSet<u32>, HashSet<u32>) = (HashSet::new(), HashSet::new());
+    for (j, c) in code.iter().enumerate().skip(from.min(code.len())) {
+        if targets.contains(&j) {
+            bk.clear();
+            bvk.clear();
+        }
+        let r = reads(c, wave32);
+        if !straight.contains(&j) {
+            later_at.extend(r.iter().filter(|&&x| !bk.contains(&x) && !(x >= V && x < SCC && bvk.contains(&x))).map(|&x| (x, j)));
+        }
+        later.extend(r);
+        if is_branch(c.name) {
+            bk.clear();
+            bvk.clear();
+            continue;
+        }
+        for x in kills(c, wave32) {
+            if (V..SCC).contains(&x) {
+                bvk.insert(x);
+            } else {
+                bk.insert(x);
+            }
+        }
+        if writes(c).is_none_or(|w| w.contains(&126) || w.contains(&127)) {
+            bvk.clear();
+        }
     }
-    (first, later)
+    (first, later, later_at)
 }
 
-fn vdst(i: &Instr) -> Option<u32> {
+fn committed_reads(code: &[Instr], exit: usize, replaced: &BTreeSet<usize>, regs: &[u32], wave32: bool) -> HashMap<u32, Result<usize, String>> {
+    let n = code.len();
+    let full: u32 = (1u32 << regs.len()) - 1;
+    let mut fin: Vec<Option<u32>> = vec![None; n];
+    let mut out: HashMap<u32, Result<usize, String>> = HashMap::new();
+    if exit >= n {
+        return out;
+    }
+    fin[exit] = Some(0);
+    let mut work = vec![exit];
+    let mut steps = 0usize;
+    while let Some(k) = work.pop() {
+        steps += 1;
+        if steps > 400_000 {
+            for &r in regs {
+                out.entry(r).or_insert_with(|| Err("the code after the walk is too large to follow".into()));
+            }
+            return out;
+        }
+        let i = &code[k];
+        let mut f = fin[k].unwrap();
+        if !replaced.contains(&k) {
+            for (j, &r) in regs.iter().enumerate() {
+                if f & (1 << j) == 0 && reads(i, wave32).contains(&r) && !status_use(i, r - V) {
+                    out.entry(r).or_insert(Ok(k));
+                }
+            }
+            if writes(i).is_none_or(|w| w.contains(&126) || w.contains(&127)) {
+                f = 0;
+            }
+            let ks = kills(i, wave32);
+            for (j, r) in regs.iter().enumerate() {
+                if ks.contains(r) {
+                    f |= 1 << j;
+                }
+            }
+        }
+        let f = f & full;
+        let mut succ = Vec::new();
+        match i.name {
+            "S_ENDPGM" | "S_CODE_END" => {}
+            "S_SETPC_B64" | "S_SWAPPC_B64" | "S_CALL_B64" | "S_RFE_B64" => {
+                for &r in regs {
+                    out.entry(r).or_insert_with(|| Err(format!("+{:#x}: {} after the walk (its target is not followed)", i.at, i.name)));
+                }
+                continue;
+            }
+            name if is_branch(name) => {
+                let Some(t) = branch_target(code, i) else {
+                    for &r in regs {
+                        out.entry(r).or_insert_with(|| Err(format!("+{:#x}: a branch after the walk to no instruction", i.at)));
+                    }
+                    continue;
+                };
+                succ.push(t);
+                if name != "S_BRANCH" {
+                    succ.push(k + 1);
+                }
+            }
+            _ => succ.push(k + 1),
+        }
+        for s in succ {
+            if s >= code.len() {
+                continue;
+            }
+            let nf = match fin[s] {
+                None => f,
+                Some(old) => old & f,
+            };
+            if fin[s] != Some(nf) {
+                fin[s] = Some(nf);
+                work.push(s);
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn vdst(i: &Instr) -> Option<u32> {
     match i.format {
         Format::Vop1 | Format::Vop2 => Some(i.bits(24, 17)),
         Format::Vop3a | Format::Vop3b if i.op >= 256 => Some(i.bits(7, 0)),
@@ -438,7 +582,7 @@ fn vdst(i: &Instr) -> Option<u32> {
     }
 }
 
-fn cndmask(i: &Instr) -> Option<(u32, Operand, Operand, Operand)> {
+pub(super) fn cndmask(i: &Instr) -> Option<(u32, Operand, Operand, Operand)> {
     if i.name != "V_CNDMASK_B32" {
         return None;
     }
@@ -449,7 +593,7 @@ fn cndmask(i: &Instr) -> Option<(u32, Operand, Operand, Operand)> {
     }
 }
 
-fn compare(i: &Instr) -> Option<(&'static str, u32, Operand, Operand)> {
+pub(super) fn compare(i: &Instr) -> Option<(&'static str, u32, Operand, Operand)> {
     if !i.name.starts_with("V_CMP_") {
         return None;
     }
@@ -460,7 +604,7 @@ fn compare(i: &Instr) -> Option<(&'static str, u32, Operand, Operand)> {
     }
 }
 
-fn sgpr_of(o: Operand) -> Option<u32> {
+pub(super) fn sgpr_of(o: Operand) -> Option<u32> {
     match o {
         Operand::Sgpr(n) => Some(n as u32),
         Operand::VccLo => Some(106),
@@ -468,15 +612,15 @@ fn sgpr_of(o: Operand) -> Option<u32> {
     }
 }
 
-fn last_writer(code: &[Instr], lo: usize, k: usize, r: u32) -> Option<usize> {
+pub(super) fn last_writer(code: &[Instr], lo: usize, k: usize, r: u32) -> Option<usize> {
     (lo..k).rev().find(|&j| writes(&code[j]).is_none_or(|w| w.contains(&r)))
 }
 
-fn writes_in(code: &[Instr], lo: usize, hi: usize, r: u32) -> bool {
+pub(super) fn writes_in(code: &[Instr], lo: usize, hi: usize, r: u32) -> bool {
     (lo..hi).any(|j| writes(&code[j]).is_none_or(|w| w.contains(&r)))
 }
 
-fn or_leaves(code: &[Instr], lo: usize, k: usize, m: u32, depth: u32, out: &mut Vec<usize>) -> Result<(), String> {
+pub(super) fn or_leaves(code: &[Instr], lo: usize, k: usize, m: u32, depth: u32, out: &mut Vec<usize>) -> Result<(), String> {
     if depth > 6 {
         return Err("rt walk: the commit mask is a deeper OR than measured".into());
     }
@@ -496,11 +640,130 @@ fn or_leaves(code: &[Instr], lo: usize, k: usize, m: u32, depth: u32, out: &mut 
     Err(format!("+{:#x}: the commit mask is made by {} (an OR of the T, TMin and face tests measured: any-hit or other decision)", i.at, i.name))
 }
 
+struct Front {
+    tests: Vec<usize>,
+    r: u32,
+    allow: Vec<usize>,
+}
+
+fn front_lambda(code: &[Instr], head: usize, c: usize, m: u32, cand: u8) -> Result<Front, Option<String>> {
+    let w64 = !W32.with(|w| w.get());
+    let Some(d) = last_writer(code, head, c, m) else { return Err(None) };
+    let i = &code[d];
+    if !(i.name == "S_AND_B32" || (i.name == "S_AND_B64" && w64)) || i.bits(22, 16) != m {
+        return Err(None);
+    }
+    let e = |k: usize, what: &str| Some(format!("+{:#x}: {what}", code[k].at));
+    let vg = |o: Operand| if let Operand::Vgpr(v) = o { Some(v as u32) } else { None };
+    let wr = |k: usize, v: u32, name: &str| last_writer(code, head, k, V + v).filter(|&j| code[j].name == name && vdst(&code[j]) == Some(v));
+    let (mut hk, mut op) = (None, None);
+    for o in [i.src(7, 0), i.src(15, 8)] {
+        let Some(sg) = sgpr_of(o) else { return Err(e(d, "the lambda's AND reads a non-register")) };
+        let Some(k) = last_writer(code, head, d, sg) else { return Err(e(d, "an operand of the lambda's AND is not written in the loop")) };
+        match compare(&code[k]).filter(|x| x.1 == sg) {
+            Some(("V_CMP_EQ_I32" | "V_CMP_EQ_U32", _, Operand::Literal(0xfe), Operand::Vgpr(h))) => hk = Some((k, h as u32)),
+            Some(("V_CMP_NE_I32" | "V_CMP_NE_U32", _, Operand::Int(1), Operand::Vgpr(o))) => op = Some((k, o as u32)),
+            _ => return Err(e(k, &format!("{} in the lambda's AND (the hit kind == 0xfe and opacity != 1 tests measured)", code[k].name))),
+        }
+    }
+    let (Some((kf, h)), Some((ko, o))) = (hk, op) else { return Err(e(d, "the lambda's AND is not of the hit kind and opacity tests")) };
+    let Some(kx) = wr(kf, h, "V_XOR_B32").filter(|&j| code[j].format == Format::Vop2) else { return Err(e(kf, "the hit kind is not a v_xor_b32")) };
+    let mut state = None;
+    let mut det = false;
+    for x in [vg(code[kx].src(8, 0)), Some(code[kx].bits(16, 9))] {
+        let Some(x) = x else { return Err(e(kx, "the hit kind's XOR reads a non-VGPR")) };
+        if let Some(j) = wr(kx, x, "V_BFE_U32").filter(|&j| code[j].format == Format::Vop3a && code[j].src(49, 41) == Operand::Int(1) && code[j].src(58, 50) == Operand::Int(1)) {
+            state = vg(code[j].src(40, 32));
+        } else if let Some(j) = wr(kx, x, "V_CNDMASK_B32") {
+            let Some((_, Operand::Literal(0xff), Operand::Vgpr(z), mk)) = cndmask(&code[j]) else { return Err(e(j, "the facing select is not cndmask(0xff, 0xfe)")) };
+            let zw = wr(j, z as u32, "V_MOV_B32").is_some_and(|q| code[q].src(8, 0) == Operand::Literal(0xfe));
+            let Some(ms) = sgpr_of(mk) else { return Err(e(j, "the facing select's mask is not an SGPR")) };
+            let dt = last_writer(code, head, j, ms).and_then(|q| compare(&code[q]).filter(|x| x.1 == ms));
+            det = zw && matches!(dt, Some(("V_CMP_LT_F32", _, Operand::Int(0), Operand::Vgpr(_))));
+            if !det {
+                return Err(e(j, "the facing select is not 0xfe when 0 < det, else 0xff"));
+            }
+        } else {
+            return Err(e(kx, "a hit-kind XOR operand of a shape not measured"));
+        }
+    }
+    let Some(st) = state.filter(|_| det) else { return Err(e(kx, "the hit kind is not (bit 1 of the ray state) XOR the facing")) };
+    let Some(ka) = wr(ko, o, "V_AND_OR_B32").filter(|&j| matches!((code[j].src(40, 32), code[j].src(49, 41)), (x, y) if (x, y) == (Operand::Vgpr(o as u8), Operand::Int(1)) || (x, y) == (Operand::Int(1), Operand::Vgpr(o as u8)))) else { return Err(e(ko, "the opacity is not (o & 1) | force bits")) };
+    let Some(x) = vg(code[ka].src(58, 50)) else { return Err(e(ka, "the opacity's force bits are not a VGPR")) };
+    let Some(kb) = wr(ka, x, "V_BFE_U32").filter(|&j| code[j].src(40, 32) == Operand::Vgpr(st as u8) && code[j].src(49, 41) == Operand::Int(4) && code[j].src(58, 50) == Operand::Int(2)) else { return Err(e(ka, "the force bits are not bits 4..5 of the same ray state")) };
+    let loop_end = (c..code.len()).filter(|&k| is_branch(code[k].name) && branch_target(code, &code[k]).is_some_and(|t| t <= head)).max().unwrap_or(c);
+    for (v, def, only) in [(o, ka, ko), (x, kb, ka)] {
+        if let Some(k) = (head..=loop_end).find(|&k| k != only && k != def && reads(&code[k], !w64).contains(&(V + v)) && last_writer(code, head, k, V + v) == Some(def)) {
+            return Err(e(k, &format!("the lambda's v{v} is read again by {}", code[k].name)));
+        }
+    }
+    let Some(kg) = last_writer(code, head, d, 126) else { return Err(e(d, "no EXEC gate before the lambda")) };
+    let g = &code[kg];
+    if !(g.name == "S_AND_SAVEEXEC_B32" || (g.name == "S_AND_SAVEEXEC_B64" && w64)) {
+        return Err(e(kg, &format!("the lambda's EXEC gate is {} (s_and_saveexec measured)", g.name)));
+    }
+    if let Some(k) = (kg + 1..=c).find(|&k| is_branch(code[k].name) && code[k].name != "S_CBRANCH_EXECZ") {
+        return Err(e(k, "a branch between the EXEC gate and the commit"));
+    }
+    if let Some(k) = (kg + 1..=c).find(|&k| writes(&code[k]).is_none_or(|w| w.contains(&126))) {
+        return Err(e(k, "EXEC written between the gate and the commit"));
+    }
+    let Some(sy) = sgpr_of(g.src(7, 0)) else { return Err(e(kg, "the EXEC gate reads a non-register")) };
+    let Some(kn) = last_writer(code, head, kg, sy) else { return Err(e(kg, "the EXEC gate's mask is not written in the loop")) };
+    let n = &code[kn];
+    if !(n.name == "S_NOR_B32" || (n.name == "S_NOR_B64" && w64)) || n.bits(22, 16) != sy {
+        return Err(e(kn, &format!("the EXEC gate's mask is made by {} (s_nor of the failing tests measured)", n.name)));
+    }
+    let mut tests = Vec::new();
+    for o in [n.src(7, 0), n.src(15, 8)] {
+        let Some(sg) = sgpr_of(o) else { return Err(e(kn, "the gate's NOR reads a non-register")) };
+        or_leaves(code, head, kn, sg, 1, &mut tests).map_err(Some)?;
+    }
+    let mut r = None;
+    for k in d + 1..=loop_end {
+        if writes(&code[k]).is_none_or(|w| w.contains(&m)) {
+            break;
+        }
+        if let Some((dst, Operand::Vgpr(a), Operand::Vgpr(mm), mk)) = cndmask(&code[k]) {
+            if sgpr_of(mk) == Some(m) && a as u32 == dst && dst != mm as u32 {
+                let Some(km) = wr(k, mm as u32, "V_MIN_F32").filter(|&j| code[j].format == Format::Vop2) else { return Err(e(k, "a register the lambda keeps is not a minimum")) };
+                let ops = [code[km].src(8, 0), Operand::Vgpr(code[km].bits(16, 9) as u8)];
+                if !(ops.contains(&Operand::Vgpr(dst as u8)) && ops.contains(&Operand::Vgpr(cand))) {
+                    return Err(e(km, "the lambda's minimum is not min(R, t)"));
+                }
+                if r.replace((dst, k)).is_some() {
+                    return Err(e(k, "two registers kept by the lambda"));
+                }
+            }
+        }
+    }
+    let Some((r, kr)) = r else { return Err(e(d, "no minimum kept by the lambda")) };
+    if let Some(k) = (head..=loop_end).find(|&k| k != kr && writes(&code[k]).is_none_or(|w| w.contains(&(V + r)))) {
+        return Err(e(k, &format!("the lambda's minimum v{r} is written again by {}", code[k].name)));
+    }
+    Ok(Front { tests, r, allow: vec![kb] })
+}
+
 fn same(a: Operand, b: Operand) -> bool {
     a == b
 }
 
 pub fn plan(code: &[Instr], raw: &[u8], wave32: bool) -> Vec<Result<Walk, String>> {
+    with_precise(|| plan_inner(code, raw, wave32))
+}
+
+pub(super) fn precise() -> bool {
+    PRECISE.with(|p| p.get())
+}
+
+pub(super) fn with_precise<T>(f: impl FnOnce() -> T) -> T {
+    let old = PRECISE.with(|p| p.replace(true));
+    let r = f();
+    PRECISE.with(|p| p.set(old));
+    r
+}
+
+fn plan_inner(code: &[Instr], raw: &[u8], wave32: bool) -> Vec<Result<Walk, String>> {
     W32.with(|w| w.set(wave32));
     let regions = h58::regions(code, raw);
     let mut lo = 0;
@@ -527,7 +790,11 @@ fn walk(code: &[Instr], g: Region, lo: usize, wave32: bool) -> Result<Walk, Stri
     let (head, exit) = (g.head, g.exit);
     let at = code[g.anchors[0]].at;
     let ix = &code[g.anchors[0]];
-    let emit_at = if head > 0 && code[head - 1].name == "S_BRANCH" && branch_target(code, &code[head - 1]).is_some_and(|t| t > head && t < exit) { head - 1 } else { head };
+    let mut pb = head;
+    while pb > 0 && code[pb - 1].name == "S_NOP" {
+        pb -= 1;
+    }
+    let emit_at = if pb > 0 && code[pb - 1].name == "S_BRANCH" && branch_target(code, &code[pb - 1]).is_some_and(|t| t > head && t < exit) { pb - 1 } else { head };
     let targets: HashSet<usize> = code.iter().filter(|c| is_branch(c.name)).filter_map(|c| branch_target(code, c)).collect();
     let mut seg = emit_at;
     while seg > lo && !is_branch(code[seg - 1].name) && !targets.contains(&seg) {
@@ -537,6 +804,30 @@ fn walk(code: &[Instr], g: Region, lo: usize, wave32: bool) -> Result<Walk, Stri
     let addr = super::h45::mimg_addr(ix);
     let t_reg = addr[2];
     let init = |r: u32, upto: usize| -> Result<(usize, Operand), String> {
+        if r == t_reg && upto == emit_at && last_writer(code, seg, emit_at, V + r).is_none() {
+            return Ok((emit_at, Operand::Vgpr(r as u8)));
+        }
+        if upto == exit && last_writer(code, seg, emit_at, V + r).is_none_or(|d| code[d].name != "V_MOV_B32") {
+            let copy = last_writer(code, 0, emit_at, V + r).and_then(|d| {
+                let i = &code[d];
+                let x = match (i.name, i.format) {
+                    ("V_MOV_B32", Format::Vop1) if vdst(i) == Some(r) => i.src(8, 0),
+                    ("V_LSHRREV_B64", Format::Vop3a) if i.src(40, 32) == Operand::Int(0) && i.bits(15, 8) == 0 && i.bits(63, 59) == 0 && (i.bits(7, 0) == r || i.bits(7, 0) + 1 == r) => match i.src(49, 41) {
+                        Operand::Vgpr(x0) => Operand::Vgpr(x0 + (r - i.bits(7, 0)) as u8),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                Some((d, x))
+            });
+            if let Some((d, x)) = copy {
+                let entered = code.iter().enumerate().any(|(b, c)| is_branch(c.name) && branch_target(code, c).is_some_and(|t| t > d && t <= emit_at) && !(b > d && b < emit_at) && !(emit_at..exit).contains(&b));
+                let xw = op_reg(x).is_some_and(|xr| (d + 1..exit).any(|j| writes(&code[j]).is_none_or(|w| w.contains(&xr))));
+                if !entered && !xw && !matches!(x, Operand::Literal(_)) {
+                    return Ok((d, x));
+                }
+            }
+        }
         let Some(d) = last_writer(code, seg, emit_at, V + r) else { return Err(format!("+{at:#x}: intersect operand v{r} is not set in the straight code before the walk")) };
         let i = &code[d];
         if r == t_reg && upto == emit_at && vdst(i) == Some(r) && (d + 1..emit_at).all(|j| writes(&code[j]).is_some_and(|w| !w.contains(&(V + r)))) && i.name != "V_MOV_B32" {
@@ -565,15 +856,43 @@ fn walk(code: &[Instr], g: Region, lo: usize, wave32: bool) -> Result<Walk, Stri
         *w = x;
     }
     let tw: Vec<usize> = lp.clone().filter(|&k| writes(&code[k]).is_none_or(|w| w.contains(&(V + t_reg)))).collect();
-    let [c] = tw[..] else { return Err(format!("+{at:#x}: the T register v{t_reg} is written {} times in the loop (1, the commit, measured)", tw.len())) };
+    let lam = if tw.len() == 2 {
+        match super::h116::lambda(code, head, exit, t_reg, wave32) {
+            Ok(l) => Some(l),
+            Err(Some(why)) => return Err(why),
+            Err(None) => None,
+        }
+    } else {
+        None
+    };
+    if g.foreign > 0 && lam.is_none() {
+        return Err(format!("+{at:#x}: any-hit code inside the walk ({} texture / buffer reads in its loop, ShortStack) not of the lambda shape h116 writes (T written {} times in the loop)", g.foreign, tw.len()));
+    }
+    let c = if lam.is_some() { tw[0] } else {
+        let [c] = tw[..] else { return Err(format!("+{at:#x}: the T register v{t_reg} is written {} times in the loop (1, the commit, measured)", tw.len())) };
+        c
+    };
     let Some((_, cand, keep, m)) = cndmask(&code[c]) else { return Err(format!("+{at:#x}: the T register is written by {} (a v_cndmask commit measured)", code[c].name)) };
+    let (cand, keep) = if lam.is_some() { (keep, cand) } else { (cand, keep) };
     if keep != Operand::Vgpr(t_reg as u8) {
         return Err(format!("+{:#x}: the T commit keeps another register", code[c].at));
     }
     let Operand::Vgpr(cand) = cand else { return Err(format!("+{:#x}: the candidate T is not a VGPR", code[c].at)) };
     let Some(m) = sgpr_of(m) else { return Err(format!("+{:#x}: the commit mask is not an SGPR", code[c].at)) };
     let mut leaves = Vec::new();
-    or_leaves(code, head, c, m, 0, &mut leaves)?;
+    let mut front: Option<Front> = None;
+    if let Some(l) = &lam {
+        leaves = l.tests.clone();
+    } else if let Err(e) = or_leaves(code, head, c, m, 0, &mut leaves) {
+        match front_lambda(code, head, c, m, cand) {
+            Ok(f) => {
+                leaves = f.tests.clone();
+                front = Some(f);
+            }
+            Err(Some(why)) => return Err(format!("{e}; as the front-face any-hit lambda: {why}")),
+            Err(None) => return Err(e),
+        }
+    }
     let (mut ge, mut tmin, mut face) = (0, None, 0);
     for &l in &leaves {
         let (name, _, a, b) = compare(&code[l]).unwrap();
@@ -595,7 +914,14 @@ fn walk(code: &[Instr], g: Region, lo: usize, wave32: bool) -> Result<Walk, Stri
         }
     }
     let mut committed = vec![t_reg];
-    for k in c + 1..exit {
+    let from = if lam.is_some() { exit } else { last_writer(code, head, c, m).map_or(c, |d| d + 1) };
+    if let Some(l) = &lam {
+        committed.extend(l.committed.iter().map(|x| x.0).filter(|&d| d != t_reg));
+    }
+    for k in from..exit {
+        if k == c {
+            continue;
+        }
         let i = &code[k];
         if writes(i).is_none_or(|w| w.contains(&m)) {
             break;
@@ -618,12 +944,17 @@ fn walk(code: &[Instr], g: Region, lo: usize, wave32: bool) -> Result<Walk, Stri
     } else if !bitcmp.is_empty() {
         return Err(format!("+{at:#x}: {} run-time ACCEPT_FIRST_HIT tests (1 measured)", bitcmp.len()));
     } else {
-        let first = (block_start..block_end).any(|k| cndmask(&code[k]).is_some_and(|(_, a, b, mm)| a == Operand::Int(0) && b == Operand::Int(3) && sgpr_of(mm) == Some(m)));
-        const_flags(code, head, exit, at)?;
-        Flags::Const(if first { 4 } else { 0 })
+        let first = lam.is_none() && (block_start..block_end).any(|k| cndmask(&code[k]).is_some_and(|(_, a, b, mm)| a == Operand::Int(0) && b == Operand::Int(3) && sgpr_of(mm) == Some(m)));
+        let allow: &[usize] = match (&front, &lam) {
+            (Some(f), _) => &f.allow[..],
+            (_, Some(l)) => &l.allow[..],
+            _ => &[][..],
+        };
+        let force = const_flags(code, head, exit, at, allow)?;
+        Flags::Const(if first { 4 } else { 0 } | force)
     };
     let mask = instance_mask(code, head, exit, at)?;
-    let (first, later) = live_after(code, exit, g.start, wave32);
+    let (first, later, later_at) = live_after(code, exit, g.start, wave32);
     let mut getters = Vec::new();
     let mut after_skip = BTreeSet::new();
     let mut exempt: HashSet<(u32, usize)> = HashSet::new();
@@ -646,8 +977,14 @@ fn walk(code: &[Instr], g: Region, lo: usize, wave32: bool) -> Result<Walk, Stri
     if let Flags::Reg(r) = flags {
         inputs.push(r);
     }
+    if let Some(f) = &front {
+        inputs.push(V + f.r);
+    }
+    if let Some(l) = &lam {
+        inputs.extend(l.inputs.iter().copied());
+    }
     let live: HashSet<u32> = first.iter().map(|x| x.0).chain(later.iter().copied()).collect();
-    let mut walk_set: BTreeSet<usize> = (emit_at..exit).collect();
+    let mut walk_set: BTreeSet<usize> = (emit_at..exit).filter(|&k| !lam.as_ref().is_some_and(|l| l.runs(k))).collect();
     for j in (seg..emit_at).rev() {
         let i = &code[j];
         let stack_init = i.name == "DS_WRITE_B32";
@@ -686,16 +1023,24 @@ fn walk(code: &[Instr], g: Region, lo: usize, wave32: bool) -> Result<Walk, Stri
             None => return Err(format!("+{:#x}: {} in the walk may write any register", code[k].at, code[k].name)),
         }
     }
+    if let Some(l) = &lam {
+        for r in &l.kept {
+            wrote.remove(r);
+        }
+    }
+    let cregs: Vec<u32> = committed.iter().filter(|&&x| x != t_reg).map(|&x| V + x).collect();
+    let creads = committed_reads(code, exit, &walk_set, &cregs, wave32);
     let mut status_regs = Vec::new();
     let mut seen: BTreeSet<u32> = BTreeSet::new();
     for &(r, k) in &first {
         if !wrote.contains(&r) || !seen.insert(r) {
             continue;
         }
-        if r == V + t_reg {
+        if r == V + t_reg || front.as_ref().is_some_and(|f| r == V + f.r) {
             continue;
         }
-        if r >= V && r < SCC && committed.contains(&(r - V)) && !later.contains(&r) {
+        let later_ok = |r: u32| !creads.contains_key(&r);
+        if r >= V && r < SCC && committed.contains(&(r - V)) && later_ok(r) {
             let uses: Vec<usize> = first.iter().filter(|x| x.0 == r).map(|x| x.1).collect();
             if uses.iter().all(|&u| status_use(&code[u], r - V)) {
                 status_regs.push(r - V);
@@ -705,13 +1050,23 @@ fn walk(code: &[Instr], g: Region, lo: usize, wave32: bool) -> Result<Walk, Stri
             return Err(format!("+{:#x}: committed register v{} is read after the walk by {} at +{:#x}: a committed getter, not written yet", at, r - V, code[*u].name, code[*u].at));
         }
         let name = if r >= V && r < SCC { format!("v{}", r - V) } else if r == SCC { "scc".into() } else if r >= 126 { "exec".into() } else { format!("s{r}") };
-        return Err(format!("+{at:#x}: {name}, written by the walk, is read after it at +{:#x} ({}): not a value written here", code[k].at, code[k].name));
+        let other = match creads.get(&r) {
+            Some(Ok(x)) => format!("; it may reach +{:#x} ({})", code[*x].at, code[*x].name),
+            Some(Err(why)) => format!("; {why}"),
+            None => String::new(),
+        };
+        return Err(format!("+{at:#x}: {name}, written by the walk, is read after it at +{:#x} ({}): not a value written here{other}", code[k].at, code[k].name));
     }
-    for &r in &later {
-        if wrote.contains(&r) && r != V + t_reg {
-            return Err(format!("+{at:#x}: register {r} written by the walk is read after the walk's straight-line exit"));
+    for &(r, k) in &later_at {
+        if walk_set.contains(&k) || !wrote.contains(&r) || r == V + t_reg || front.as_ref().is_some_and(|f| r == V + f.r) {
+            continue;
         }
+        if r >= V && r < SCC && status_regs.contains(&(r - V)) {
+            continue;
+        }
+        return Err(format!("+{at:#x}: register {r} written by the walk is read after the walk's straight-line exit (+{:#x} {})", code[k].at, code[k].name));
     }
+    let _ = &later;
     if later.contains(&(V + t_reg)) && false {
         unreachable!();
     }
@@ -722,7 +1077,7 @@ fn walk(code: &[Instr], g: Region, lo: usize, wave32: bool) -> Result<Walk, Stri
         return Err(format!("+{:#x}: the stack init is not left out (it would be the only LDS write)", code[k].at));
     }
     let skip = skip_of(&walk_set, emit_at);
-    Ok(Walk { tlas: g.tlas, emit_at, exit, skip, origin: [world[0], world[1], world[2]], dir: [world[3], world[4], world[5]], tmin, tmax, mask, flags, t_reg, status_regs, getters, after_skip, region: g })
+    Ok(Walk { tlas: g.tlas, emit_at, exit, skip, origin: [world[0], world[1], world[2]], dir: [world[3], world[4], world[5]], tmin, tmax, mask, flags, t_reg, status_regs, getters, after_skip, front_min: front.map(|f| f.r), lambda: lam, region: g })
 }
 
 fn skip_of(walk_set: &BTreeSet<usize>, emit_at: usize) -> BTreeSet<usize> {
@@ -824,14 +1179,24 @@ fn getter(code: &[Instr], exit: usize, k1: usize, vi: u32, tlas: &Tlas, skip: &B
 }
 
 fn status_use(i: &Instr, r: u32) -> bool {
-    let Some((n, _, a, b)) = compare(i) else { return false };
+    let cmpx = (i.format == Format::Vopc && i.name.starts_with("V_CMPX_") && !matches!(i.bits(8, 0), 233 | 234 | 249 | 250)).then(|| (i.name.replacen("V_CMPX_", "V_CMP_", 1), 106, i.src(8, 0), Operand::Vgpr(i.bits(16, 9) as u8)));
+    let Some((n, _, a, b)) = compare(i).map(|(n, d, a, b)| (n.to_string(), d, a, b)).or(cmpx) else { return false };
+    let n = n.as_str();
     b == Operand::Vgpr(r as u8) && ((n == "V_CMP_EQ_I32" || n == "V_CMP_NE_I32" || n == "V_CMP_EQ_U32" || n == "V_CMP_NE_U32") && a == Operand::Int(0) || n == "V_CMP_CLASS_F32" && a == Operand::Literal(0xff80_0000))
 }
 
-fn const_flags(code: &[Instr], head: usize, exit: usize, at: usize) -> Result<(), String> {
+fn const_flags(code: &[Instr], head: usize, exit: usize, at: usize, allow: &[usize]) -> Result<u32, String> {
     let mut state = None;
+    let mut force = 0;
     for k in head..exit {
         let i = &code[k];
+        if i.name == "V_BFI_B32" && i.src(40, 32) == Operand::Int(60) && matches!(i.src(49, 41), Operand::Int(32) | Operand::Literal(32)) && i.src(58, 50) == Operand::Vgpr(i.bits(7, 0) as u8) {
+            if state.replace((k, vdst(i).unwrap_or(i.bits(7, 0)))).is_some() {
+                return Err(format!("+{at:#x}: constant ray flags: two instance updates"));
+            }
+            force = 2;
+            continue;
+        }
         if i.name == "V_BFI_B32" && i.src(40, 32) == Operand::Int(60) {
             let Operand::Vgpr(a) = i.src(49, 41) else { continue };
             let Some(d) = last_writer(code, head, k, V + a as u32) else { continue };
@@ -839,6 +1204,18 @@ fn const_flags(code: &[Instr], head: usize, exit: usize, at: usize) -> Result<()
             if l.name == "V_LSHLREV_B32" && vdst(l) == Some(a as u32) && l.src(8, 0) == Operand::Int(2) && l.format == Format::Vop2 && l.bits(16, 9) == a as u32 {
                 if let Some(d2) = last_writer(code, head, d, V + a as u32) {
                     let n = &code[d2];
+                    if n.name == "V_AND_OR_B32" && n.format == Format::Vop3a && vdst(n) == Some(a as u32) && n.src(40, 32) == Operand::Int(12) {
+                        if let (Operand::Vgpr(f), Operand::Vgpr(cv)) = (n.src(49, 41), n.src(58, 50)) {
+                            let shr24 = last_writer(code, head, d2, V + f as u32).is_some_and(|q| code[q].name == "V_LSHRREV_B32" && code[q].format == Format::Vop2 && vdst(&code[q]) == Some(f as u32) && code[q].src(8, 0) == Operand::Int(24));
+                            if let (true, Some(cull)) = (shr24, face_cull(code, head, d2, cv as u32, f as u32)) {
+                                if state.replace((k, vdst(i).unwrap())).is_some() {
+                                    return Err(format!("+{at:#x}: constant ray flags: two instance updates"));
+                                }
+                                force |= cull;
+                                continue;
+                            }
+                        }
+                    }
                     if n.name == "V_AND_B32" && n.format == Format::Vop2 && vdst(n) == Some(a as u32) && n.src(8, 0) == Operand::Int(12) {
                         let f = n.bits(16, 9);
                         if let Some(d3) = last_writer(code, head, d2, V + f) {
@@ -852,7 +1229,7 @@ fn const_flags(code: &[Instr], head: usize, exit: usize, at: usize) -> Result<()
             }
         }
     }
-    let Some((_, st)) = state else { return Err(format!("+{at:#x}: constant ray flags: the instance update is not `(flags & 0xC) << 2` into bits 2..5 (FORCE_OPAQUE / NON_OPAQUE or face-cull flags, or a shape not measured)")) };
+    let Some((_, st)) = state else { return Err(format!("+{at:#x}: constant ray flags: the instance update is not `(flags & 0xC) << 2` (or the constant 32 of FORCE_NON_OPAQUE) into bits 2..5 (FORCE_OPAQUE or face-cull flags, or a shape not measured)")) };
     let mut todo = vec![(st, state.unwrap().0)];
     let mut done = BTreeSet::new();
     while let Some((r, def)) = todo.pop() {
@@ -866,9 +1243,10 @@ fn const_flags(code: &[Instr], head: usize, exit: usize, at: usize) -> Result<()
         let order: Vec<usize> = (def + 1..exit).chain(head..=def).collect();
         for k in order {
             let i = &code[k];
-            if reads(i, true).contains(&(V + r)) {
+            if super::h116::reads_exact(i, true).contains(&(V + r)) {
                 let src = |hi, lo| i.src(hi, lo) == Operand::Vgpr(r as u8);
                 let ok = match i.name {
+                    _ if allow.contains(&k) => true,
                     "V_BFE_I32" | "V_BFE_U32" => src(40, 32) && matches!((i.src(49, 41), i.src(58, 50)), (Operand::Int(o), Operand::Int(w)) if o + w <= 4 || o >= 6),
                     "V_BFI_B32" if !src(40, 32) && !src(49, 41) && src(58, 50) => {
                         todo.push((vdst(i).unwrap(), k));
@@ -895,7 +1273,43 @@ fn const_flags(code: &[Instr], head: usize, exit: usize, at: usize) -> Result<()
             }
         }
     }
-    Ok(())
+    Ok(force)
+}
+
+fn face_cull(code: &[Instr], head: usize, before: usize, c: u32, f: u32) -> Option<u32> {
+    let wr = |k: usize, v: u32| last_writer(code, head, k, V + v).filter(|&j| vdst(&code[j]) == Some(v));
+    let vop2 = |j: usize, name: &str, s0: Operand| code[j].name == name && code[j].format == Format::Vop2 && code[j].src(8, 0) == s0;
+    let src1 = |j: usize| code[j].bits(16, 9);
+    let kc = wr(before, c).filter(|&j| vop2(j, "V_AND_B32", Operand::Int(3)))?;
+    let mut x = src1(kc);
+    let mut cull = 0x10;
+    let mut k = kc;
+    if let Some(kn) = wr(k, x).filter(|&j| vop2(j, "V_SUB_NC_U32", Operand::Int(0))) {
+        cull = 0x20;
+        x = src1(kn);
+        k = kn;
+    }
+    let sext = |k: usize, v: u32| -> Option<usize> {
+        let ka = wr(k, v).filter(|&j| vop2(j, "V_ASHRREV_I32", Operand::Int(8)) && src1(j) == v)?;
+        wr(ka, v).filter(|&j| vop2(j, "V_LSHLREV_B32", Operand::Int(8)) && src1(j) == v)
+    };
+    let ks = sext(k, x)?;
+    let km = wr(ks, x).filter(|&j| code[j].name == "V_MUL_LO_U32" && code[j].format == Format::Vop3a)?;
+    let (Operand::Vgpr(p), Operand::Vgpr(q)) = (code[km].src(40, 32), code[km].src(49, 41)) else { return None };
+    let (kp, kq) = (sext(km, p as u32)?, sext(km, q as u32)?);
+    let is_f = |k: usize, v: u32| -> Option<usize> {
+        let kb = wr(k, v).filter(|&j| code[j].name == "V_BFE_I32" && code[j].format == Format::Vop3a && code[j].src(49, 41) == Operand::Int(0) && code[j].src(58, 50) == Operand::Int(2))?;
+        let Operand::Vgpr(xv) = code[kb].src(40, 32) else { return None };
+        wr(kb, xv as u32).filter(|&j| vop2(j, "V_XOR_B32", Operand::Int(1)) && src1(j) == f)?;
+        Some(kb)
+    };
+    let ok = |a: (usize, u32), b: (usize, u32)| -> bool {
+        let Some(fl) = wr(a.0, a.1).filter(|&j| code[j].name == "V_LSHLREV_B32") else { return false };
+        let Some(kb) = is_f(fl, a.1) else { return false };
+        let Some(cl) = wr(b.0, b.1).filter(|&j| code[j].name == "V_LSHLREV_B32") else { return false };
+        wr(cl, b.1).is_some_and(|j| vop2(j, "V_AND_B32", Operand::Int(1)) && src1(j) == a.1 && wr(j, a.1) == Some(kb))
+    };
+    (ok((kp + 1, p as u32), (kq + 1, q as u32)) || ok((kq + 1, q as u32), (kp + 1, p as u32))).then_some(cull)
 }
 
 fn instance_mask(code: &[Instr], head: usize, exit: usize, at: usize) -> Result<Mask, String> {
@@ -958,14 +1372,60 @@ pub(super) struct H59 {
     planned: bool,
     walks: Vec<Walk>,
     errors: Vec<String>,
+    initial: Vec<super::S>,
+    active: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BaseSrc {
+    Start(u32),
+    Const(u32),
+}
+
+fn base_origin(code: &[Instr], mut before: usize, mut r: u32) -> Result<BaseSrc, String> {
+    for _ in 0..16 {
+        let Some(d) = last_writer(code, 0, before, r) else { return Ok(BaseSrc::Start(r)) };
+        let w = &code[d];
+        if w.name != "S_MOV_B32" || w.bits(22, 16) != r {
+            return Err(format!("the TLAS descriptor's table address s{r} comes from {} at +{:#x}", w.name, w.at));
+        }
+        match w.bits(7, 0) {
+            src @ 0..=104 => {
+                r = src;
+                before = d;
+            }
+            c @ 128..=192 => return Ok(BaseSrc::Const(c - 128)),
+            c @ 193..=208 => return Ok(BaseSrc::Const((-((c - 192) as i32)) as u32)),
+            255 => return w.literal().map(BaseSrc::Const).ok_or_else(|| "a literal with no word".into()),
+            o => return Err(format!("the TLAS descriptor's table address s{r} is copied from operand {o}")),
+        }
+    }
+    Err("the TLAS descriptor's table address: more than 16 copies".into())
 }
 
 pub const HONOURED_FLAGS: u32 = 0xF7;
 
 impl super::Tx {
-    pub(super) fn h59_step(&mut self, code: &[Instr], k: usize) -> Result<Option<usize>, super::Error> {
+    pub(super) fn h59_step(&mut self, code: &[Instr], index: &super::At, k: usize) -> Result<Option<usize>, super::Error> {
+        if let Some(n) = self.h59.active {
+            let l = self.h59.walks[n].lambda.clone().unwrap();
+            if let Some(&(_, x, g)) = l.loads.iter().find(|x| x.0 == k) {
+                let v = self.vgpr(x);
+                let line = format!("{v} = {};", g.hlsl());
+                self.line(if self.masked { format!("if (bb_ex) {line}") } else { line });
+                if let Some(u) = self.uniform.get_mut(x as usize) {
+                    *u = false;
+                }
+                return Ok(Some(k + 1));
+            }
+            if l.skip.contains(&k) {
+                return Ok(Some(k + 1));
+            }
+            return Ok(None);
+        }
         if !self.h59.planned {
             self.h59.planned = true;
+            self.h59.initial = self.s.clone();
             if code.iter().any(|i| i.name.starts_with("IMAGE_BVH")) {
                 let raw: Vec<u8> = self.h4.raw().map(|b| b.to_vec()).unwrap_or_else(|| code.iter().flat_map(|i| i.words.iter().flat_map(|w| w.to_le_bytes())).collect());
                 for p in plan(code, &raw, self.wave32) {
@@ -981,7 +1441,7 @@ impl super::Tx {
         }
         if let Some(n) = self.h59.walks.iter().position(|w| w.emit_at == k) {
             let w = self.h59.walks[n].clone();
-            self.h59_emit(&w, n).map_err(|e| super::Error(format!("+{:#x} rt walk: {}", code[k].at, e.0)))?;
+            self.h59_emit(code, index, &w, n).map_err(|e| super::Error(format!("+{:#x} rt walk: {}", code[k].at, e.0)))?;
             return Ok(Some(w.exit));
         }
         if self.h59.walks.iter().any(|w| w.skip.contains(&k) || w.after_skip.contains(&k)) {
@@ -1008,7 +1468,7 @@ impl super::Tx {
         Ok(None)
     }
 
-    fn h59_emit(&mut self, w: &Walk, n: usize) -> Result<(), super::Error> {
+    fn h59_emit(&mut self, code: &[Instr], index: &super::At, w: &Walk, n: usize) -> Result<(), super::Error> {
         use super::{Resource, S};
         if !self.loops.is_empty() || self.div_depth > 0 {
             return Err(super::Error("a walk inside a translated loop or divergent code: not written".into()));
@@ -1021,9 +1481,32 @@ impl super::Tx {
                 (S::User(a), S::User(b)) if b == a + 1 => self.res(Resource::RootAccelStruct { user: a }),
                 (a, b) => return Err(super::Error(format!("the TLAS s{sgpr}:s{} holds {a:?}, {b:?}, not a root SRV's address", sgpr + 1))),
             },
-            Tlas::Table { base, offset } => {
-                let _ = (base, offset);
-                return Err(super::Error("a TLAS from a descriptor table: the binding of TableAccelStruct is the lead's (not proven here)".into()));
+            Tlas::Table { base, offset, load } => {
+                let d = code[load].bits(12, 6);
+                if !w.skip.contains(&load) {
+                    match (self.s[d as usize].clone(), self.s[d as usize + 1].clone()) {
+                        (S::Desc { table: t0, offset: o0, i: 0, index: x0 }, S::Desc { table: t1, offset: o1, i: 1, index: x1 }) if t0 == t1 && o0 == o1 && x0 == x1 => match *t0 {
+                            S::Table(u) if !super::is_run(&x0) => self.res(Resource::TableAccelStruct { user: u, offset: o0, index: x0 }),
+                            S::Table(_) => return Err(super::Error("a TLAS descriptor picked at run time: not written".into())),
+                            t => return Err(super::Error(format!("a TLAS descriptor from {t:?}: not written"))),
+                        },
+                        (a, b) => return Err(super::Error(format!("the TLAS descriptor s{d}:s{} holds {a:?}, {b:?} at the walk, not dwords 0-1 of one descriptor", d + 1))),
+                    }
+                } else {
+                    if let Some(k) = (0..load).find(|&k| is_branch(code[k].name) || matches!(code[k].name, "S_SETPC_B64" | "S_SWAPPC_B64") || code.iter().any(|c| is_branch(c.name) && branch_target(code, c) == Some(k))) {
+                        return Err(super::Error(format!("+{:#x}: a branch or branch target before the left-out TLAS descriptor load", code[k].at)));
+                    }
+                    let val = |r: u32| -> Result<super::S, super::Error> {
+                        match base_origin(code, load, r).map_err(super::Error)? {
+                            BaseSrc::Start(n) => Ok(self.h59.initial.get(n as usize).cloned().unwrap_or(super::S::Unknown)),
+                            BaseSrc::Const(c) => Ok(super::S::Const(c)),
+                        }
+                    };
+                    match (val(base)?, val(base + 1)?) {
+                        (S::User(u) | S::Table(u), S::Const(0)) => self.res(Resource::TableAccelStruct { user: u, offset, index: None }),
+                        (a, b) => return Err(super::Error(format!("the TLAS descriptor's table address s{base}:s{} holds {a:?}, {b:?} at the shader's start: not a descriptor table of user data", base + 1))),
+                    }
+                }
             }
         };
         let mut f = Vec::new();
@@ -1036,13 +1519,29 @@ impl super::Tx {
             Mask::Shifted(o) => format!("({} >> 24)", self.u(o)?),
             Mask::Low8(o) => format!("({} & 255u)", self.u(o)?),
         };
+        if w.lambda.is_some() {
+            return self.h116_emit(code, index, w, n, r, &f, &tmin, &tmax, &mask);
+        }
         let mut b = String::new();
         b.push_str("{\n");
         b.push_str(&format!("    RayDesc bb_rd; bb_rd.Origin = float3({}, {}, {}); bb_rd.Direction = float3({}, {}, {}); bb_rd.TMin = {tmin}; bb_rd.TMax = {tmax};\n", f[0], f[1], f[2], f[3], f[4], f[5]));
         b.push_str("    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> bb_rq;\n");
+        let front = w.front_min.map(|r| self.vgpr(r));
+        let front_loop = |rv: &str| format!("    while (bb_rq.Proceed()) {{ if (bb_rq.CandidateTriangleFrontFace()) {rv} = asuint(min(asfloat({rv}), bb_rq.CandidateTriangleRayT())); else bb_rq.CommitNonOpaqueTriangleHit(); }}\n");
         match w.flags {
+            Flags::Const(c) if front.is_some() => {
+                let c = c & HONOURED_FLAGS;
+                b.push_str(&format!("    bb_rq.TraceRayInline(r{r}, {c}u, {mask}, bb_rd);\n"));
+                b.push_str(&front_loop(front.as_deref().unwrap()));
+            }
+            Flags::Reg(x) if front.is_some() => {
+                let v = self.u(Operand::Sgpr(x as u8))?;
+                b.push_str(&format!("    uint bb_rf = {v} & {HONOURED_FLAGS}u; if ((bb_rf & 3u) == 3u) bb_rf &= ~1u;\n"));
+                b.push_str(&format!("    bb_rq.TraceRayInline(r{r}, bb_rf, {mask}, bb_rd);\n"));
+                b.push_str(&front_loop(front.as_deref().unwrap()));
+            }
             Flags::Const(c) => {
-                let c = (c & HONOURED_FLAGS) | 1;
+                let c = (c & HONOURED_FLAGS & !3) | 1;
                 b.push_str(&format!("    bb_rq.TraceRayInline(r{r}, {c}u, {mask}, bb_rd);\n    bb_rq.Proceed();\n"));
             }
             Flags::Reg(x) => {
@@ -1071,6 +1570,94 @@ impl super::Tx {
         }
         for l in b.lines() {
             self.line(l.to_string());
+        }
+        for d in std::iter::once(w.t_reg).chain(w.status_regs.iter().copied()).chain(w.front_min) {
+            if let Some(u) = self.uniform.get_mut(d as usize) {
+                *u = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl super::Tx {
+    #[allow(clippy::too_many_arguments)]
+    fn h116_emit(&mut self, code: &[Instr], index: &super::At, w: &Walk, n: usize, r: usize, f: &[String], tmin: &str, tmax: &str, mask: &str) -> Result<(), super::Error> {
+        let l = w.lambda.clone().unwrap();
+        let body_writes: Vec<u32> = with_precise(|| (l.lo..l.hi).filter(|&k| l.runs(k)).flat_map(|k| writes(&code[k]).unwrap_or_default()).collect());
+        for g in &w.getters {
+            self.line(format!("uint bb_g{n}_{} = 0u;", g.1));
+        }
+        let wrap = self.masked;
+        let ex0 = self.ex_state();
+        self.line(if wrap { "if (bb_ex) {".into() } else { "{".into() });
+        self.line(format!("    RayDesc bb_rd; bb_rd.Origin = float3({}, {}, {}); bb_rd.Direction = float3({}, {}, {}); bb_rd.TMin = {tmin}; bb_rd.TMax = {tmax};", f[0], f[1], f[2], f[3], f[4], f[5]));
+        self.line("    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> bb_rq;".into());
+        match w.flags {
+            Flags::Const(c) => self.line(format!("    bb_rq.TraceRayInline(r{r}, {}u, {mask}, bb_rd);", c & HONOURED_FLAGS)),
+            Flags::Reg(x) => {
+                let v = self.u(Operand::Sgpr(x as u8))?;
+                self.line(format!("    uint bb_rf = {v} & {HONOURED_FLAGS}u; if ((bb_rf & 3u) == 3u) bb_rf &= ~1u;"));
+                self.line(format!("    bb_rq.TraceRayInline(r{r}, bb_rf, {mask}, bb_rd);"));
+            }
+        }
+        self.line("    while (bb_rq.Proceed()) {".into());
+        let cand = self.vgpr(l.cand);
+        self.line(format!("    {cand} = asuint(bb_rq.CandidateTriangleRayT());"));
+        for &p in &l.ptrs {
+            let v = self.vgpr(p);
+            self.line(format!("    {v} = 1u;"));
+        }
+        for &h in &l.hit {
+            let v = self.vgpr(h);
+            self.line(format!("    {v} = bb_rq.CandidateTriangleFrontFace() ? 254u : 255u;"));
+        }
+        if l.reads_t {
+            let t = self.vgpr(w.t_reg);
+            self.line(format!("    {t} = bb_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? asuint(bb_rq.CommittedRayT()) : asuint(bb_rd.TMax);"));
+        }
+        for d in std::iter::once(l.cand).chain(l.ptrs.iter().copied()).chain(l.hit.iter().copied()).chain(std::iter::once(w.t_reg)) {
+            if let Some(u) = self.uniform.get_mut(d as usize) {
+                *u = false;
+            }
+        }
+        self.set_ex_state(&super::ExState::default());
+        self.h59.active = Some(n);
+        let flow = self.block(code, index, l.lo, l.hi);
+        self.h59.active = None;
+        if !matches!(flow?, super::Flow::Falls) {
+            return Err(super::Error("the lambda's body does not fall through to its commit".into()));
+        }
+        let (ex, _) = self.mask_expr_raw(Operand::ExecLo)?;
+        let mo = if l.commit == 106 { Operand::VccLo } else { Operand::Sgpr(l.commit as u8) };
+        let (m, _) = self.mask_expr(mo)?;
+        self.line(format!("    if (({ex}) && ({m})) bb_rq.CommitNonOpaqueTriangleHit();"));
+        self.line("    }".into());
+        if wrap {
+            self.line("    bb_ex = true;".into());
+        }
+        self.set_ex_state(&ex0);
+        self.line("    bool bb_hit = bb_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;".into());
+        let t = self.vgpr(w.t_reg);
+        self.line(format!("    {t} = bb_hit ? asuint(bb_rq.CommittedRayT()) : asuint(bb_rd.TMax);"));
+        for &sr in &w.status_regs {
+            let v = self.vgpr(sr);
+            self.line(format!("    {v} = bb_hit ? 1u : 0u;"));
+        }
+        for g in &w.getters {
+            self.line(format!("    bb_g{n}_{} = bb_rq.{};", g.1, g.2));
+        }
+        self.line("}".into());
+        {
+            for x in body_writes {
+                if x < 128 && x != 126 && x != 127 {
+                    self.s[x as usize] = super::S::Unknown;
+                } else if (V..SCC).contains(&x) {
+                    if let Some(u) = self.uniform.get_mut((x - V) as usize) {
+                        *u = false;
+                    }
+                }
+            }
         }
         for d in std::iter::once(w.t_reg).chain(w.status_regs.iter().copied()) {
             if let Some(u) = self.uniform.get_mut(d as usize) {

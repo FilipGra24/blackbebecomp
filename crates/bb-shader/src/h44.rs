@@ -576,6 +576,9 @@ impl Tx {
     }
 
     pub(super) fn h44_vcc_dest(&mut self, d: u32) -> bool {
+        if self.h45_vcc64_dest(d) {
+            return true;
+        }
         if off() || self.stage != Stage::Mesh || self.wave32 || !(d == 106 || d == 107) {
             return false;
         }

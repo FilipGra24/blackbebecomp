@@ -35,6 +35,38 @@ fn on() -> bool {
     MODE.with(|m| m.get()) && !OFF.with(|o| o.get()) && !env_off()
 }
 
+thread_local! {
+    static H114: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static H114_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn h114_env_off() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("BLACKBEBE_H114_OFF").as_deref() == Ok("1"))
+}
+
+fn h114_on() -> bool {
+    H114.with(|m| m.get()) && !h114_env_off()
+}
+
+pub(super) fn h114_retry(first: Result<Translation, Error>, again: impl FnOnce() -> Result<Translation, Error>) -> Result<Translation, Error> {
+    let e = match first {
+        Ok(t) => return Ok(t),
+        Err(e) => e,
+    };
+    if h114_env_off() || env_off() || OFF.with(|o| o.get()) || H114_OFF.with(|o| o.get()) || !e.0.contains("holds Unknown where a value is read") {
+        return Err(e);
+    }
+    let prev = H114.with(|m| m.replace(true));
+    let r = again();
+    H114.with(|m| m.set(prev));
+    let at = |m: &str| m.strip_prefix("+0x").and_then(|r| usize::from_str_radix(r.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or(""), 16).ok());
+    match r {
+        Ok(t) => Ok(t),
+        Err(e2) => Err(if at(&e2.0) > at(&e.0) { e2 } else { e }),
+    }
+}
+
 pub(super) fn retry(first: Result<Translation, Error>, again: impl FnOnce() -> Result<Translation, Error>) -> Result<Translation, Error> {
     let e = match first {
         Ok(t) => return Ok(t),
@@ -51,6 +83,14 @@ pub(super) fn retry(first: Result<Translation, Error>, again: impl FnOnce() -> R
         Ok(t) => Ok(t),
         Err(e2) => Err(if at(&e2.0) > at(&e.0) { e2 } else { e }),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn h114_without<T>(f: impl FnOnce() -> T) -> T {
+    let prev = H114_OFF.with(|o| o.replace(true));
+    let r = f();
+    H114_OFF.with(|o| o.set(prev));
+    r
 }
 
 #[cfg(test)]
@@ -406,12 +446,21 @@ impl Tx {
     }
 
     pub(super) fn h83_carried(&mut self, n: usize, first: &[S], other: &[S]) -> bool {
+        if !self.h83_carry_ok(n, first, other) {
+            return false;
+        }
+        self.h77.h83_dead |= 1u128 << n;
+        true
+    }
+
+    pub(super) fn h83_carry_ok(&self, n: usize, first: &[S], other: &[S]) -> bool {
         let (Some(site), Some(live)) = (self.h77.h83.as_ref(), self.h77.live) else { return false };
         if n >= 106 || live >> n & 1 == 0 {
             return false;
         }
+        let masks_too = h114_on();
         let good = |x: &S| super::h77::plain(x) || super::h77::desc(x);
-        let bad = |x: &S| !good(x) && !matches!(x, S::Mask(_) | S::MaskHi(_));
+        let bad = |x: &S| !good(x) && (masks_too || !matches!(x, S::Mask(_) | S::MaskHi(_)));
         let (a, b) = (&first[n], &other[n]);
         let way = if good(a) && bad(b) {
             other
@@ -420,10 +469,40 @@ impl Tx {
         } else {
             return false;
         };
-        if !dead(site, way, n, self.wave32) {
+        dead(site, way, n, self.wave32)
+    }
+
+    pub(super) fn h114_mask_join(&mut self, n: usize, end: usize, first: &[S], other: &[S]) -> bool {
+        if !h114_on() {
             return false;
         }
-        self.h77.h83_dead |= 1u128 << n;
+        let Some(live) = self.h77.live else { return false };
+        let mut carried = Vec::new();
+        for k in n..end {
+            if first[k] == other[k] {
+                continue;
+            }
+            if self.h83_carry_ok(k, first, other) {
+                carried.push(k);
+            } else if k >= 106 || live >> k & 1 == 1 {
+                return false;
+            }
+        }
+        if carried.is_empty() {
+            return false;
+        }
+        for k in n..end {
+            if first[k] == other[k] {
+                continue;
+            }
+            if carried.contains(&k) {
+                self.h77.h83_dead |= 1u128 << k;
+                self.s[k] = S::Value;
+                self.sgprs_used = self.sgprs_used.max(k as u32 + 1);
+            } else {
+                self.s[k] = S::Unknown;
+            }
+        }
         true
     }
 
@@ -517,6 +596,40 @@ mod tests {
         let t = ps(&w).unwrap_or_else(|e| panic!("{e}"));
         compiles("jumps", &t.hlsl(2));
         assert!(super::without(|| ps(&w)).is_err());
+    }
+
+    fn mask_shape(tail: &[u32]) -> Vec<u32> {
+        let mut w = vec![
+            0xC8080000,
+            0xC8090001,
+            0xD4040040, 0x00020480,
+            0xBF06800B,
+            0xBF850004,
+            0xBEC1030B,
+            0xBF01800B,
+            0x859480C1,
+            0xBF820001,
+            ELSE0,
+        ];
+        w.extend(tail);
+        w.extend([
+            0x7E020280, 0x7E040280, 0x7E060280,
+            0xF800180F, 0x03020100,
+            0xBF810000, 0xBF800000,
+        ]);
+        w
+    }
+
+    #[test]
+    fn a_lane_mask_on_the_dead_way_is_carried_in_the_h114_retry() {
+        let w = mask_shape(&MASKED);
+        let t = ps(&w).unwrap_or_else(|e| panic!("{e}"));
+        let h = t.hlsl(0);
+        assert!(h.contains("s65 = "), "{h}");
+        compiles("mask_dead_way", &t.hlsl(2));
+        let _ = super::h114_without(|| ps(&w));
+        let e = ps(&mask_shape(&[0x7E000241])).err().unwrap();
+        assert!(e.contains(" holds "), "{e}");
     }
 
     #[test]

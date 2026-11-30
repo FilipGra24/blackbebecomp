@@ -30,6 +30,8 @@ What it does today:
   geometry (part of one building) now shows; most of the scene is still black.
 - Saving works: the title's own autosaves and settings are written and read back.
 - Keyboard input as a virtual controller (off by default, see below).
+- The shader pipelines a run really used are written to a list, and the next run builds them while the title
+  loads instead of at their first draw.
 
 What does not work:
 
@@ -41,6 +43,8 @@ What does not work:
   not yet a verified one.
 - It is slow: about 10-17 frames per second in the scene in the latest measured runs. Descriptor tables are now
   kept in step on a worker thread; reading the title's memory in place on the card works but is off by default.
+- Building shaders is slow: a shader that does not translate is tried again under several rule sets, and the
+  scene stays dark while that runs. A cold start of the scene can stay black for minutes.
 - It needs a lot of memory while the world loads (about 9-11 GB for the game process); that is being cut.
 - No ray tracing yet (a builder on the PC's own ray tracing exists but is off). Audio is partial.
 - It can lose the graphics device or hang.

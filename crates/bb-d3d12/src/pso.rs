@@ -64,7 +64,39 @@ pub fn serialized_topology_type(meta: &[u8]) -> Option<u32> {
     Some(meta[38] as u32)
 }
 
+fn mix(mut h: u64, bytes: &[u8]) -> u64 {
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x100_0000_01b3);
+        h ^= h >> 29;
+    }
+    for b in chunks.remainder() {
+        h = (h ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    (h ^ bytes.len() as u64).wrapping_mul(0x100_0000_01b3)
+}
+
 impl State {
+    pub fn identity(&self) -> u64 {
+        let mut h = mix(0xcbf2_9ce4_8422_2325, &[self.compute as u8]);
+        for (stage, code) in self.shaders.iter() {
+            h = mix(mix(h, stage.as_bytes()), code);
+        }
+        for (name, bytes) in self.meta.iter() {
+            h = mix(mix(h, name.as_bytes()), bytes);
+        }
+        for d in &self.derived {
+            h = mix(h, d);
+        }
+        for e in &self.inputs {
+            h = mix(h, e.name.as_bytes());
+            for w in [e.index, e.format, e.slot, e.offset, e.per_instance as u32, e.step] {
+                h = mix(h, &w.to_le_bytes());
+            }
+        }
+        mix(h, &self.topology_type.to_le_bytes())
+    }
+
     pub fn primitive_topology_type(&self) -> Option<u32> {
         match self.meta.iter().find(|(n, _)| n == "meta") {
             Some((_, m)) => serialized_topology_type(m),
@@ -109,6 +141,7 @@ unsafe impl Sync for State {}
 
 static DUMPED: AtomicU32 = AtomicU32::new(0);
 static MADE: AtomicU32 = AtomicU32::new(0);
+pub static DESTROYED: AtomicU32 = AtomicU32::new(0);
 
 pub fn dump(kind: &str, bytes: &[u8]) {
     if bytes.is_empty() {
@@ -126,6 +159,7 @@ fn dump_as(n: u32, kind: &str, bytes: &[u8]) {
 }
 
 unsafe fn destroy(this: *mut Header) {
+    DESTROYED.fetch_add(1, Relaxed);
     unsafe {
         drop(Box::from_raw(((this as *const u8).add(STATE_AT) as *const *mut State).read()));
         object::free_object(this, SIZE);
@@ -167,6 +201,7 @@ fn make(s: State, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
     }
     let object = object::new_object(table(), SIZE);
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s))) };
+    unsafe { crate::prewarm::created(object) };
     unsafe { crate::common::hand_out(object, riid, out) }
 }
 
@@ -338,6 +373,7 @@ unsafe fn deserialize(compute: bool, desc: *const DeserializeDesc, riid: *const 
     }
     let object = object::new_object(table(), SIZE);
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(state))) };
+    unsafe { crate::prewarm::created(object) };
     unsafe { crate::common::hand_out(object, riid, out) }
 }
 
@@ -363,6 +399,7 @@ pub unsafe extern "system" fn create_derived_graphics_pipeline_state_x(_device: 
     let s = State { compute: src.compute, root_signature: src.root_signature, shaders: src.shaders.clone(), derived, meta: src.meta.clone(), inputs: src.inputs.clone(), topology_type: src.topology_type };
     let object = object::new_object(table(), SIZE);
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s))) };
+    unsafe { crate::prewarm::created(object) };
     unsafe { crate::common::hand_out(object, riid, out) }
 }
 

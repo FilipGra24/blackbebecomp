@@ -515,8 +515,8 @@ impl Tx {
             let Some(slot) = self.slot(v, k, true) else { return err("V_WRITELANE_B32: more spill slots than written".into()) };
             let val = match src {
                 Operand::Sgpr(n) => self.s[n as usize].clone(),
-                Operand::VccLo if self.h39_mask_slot() || self.h44_vcc_slot() => self.s[106].clone(),
-                Operand::VccHi if self.h39_mask_slot() || self.h44_vcc_slot() => self.s[107].clone(),
+                Operand::VccLo if self.h39_mask_slot() || self.h44_vcc_slot() || self.h45_vcc64(106) => self.s[106].clone(),
+                Operand::VccHi if self.h39_mask_slot() || self.h44_vcc_slot() || self.h45_vcc64(107) => self.s[107].clone(),
                 Operand::Int(c) => S::Const(c as u32),
                 Operand::Literal(l) => S::Const(l),
                 Operand::Float(f) => S::Const(f.to_bits()),
@@ -565,14 +565,19 @@ impl Tx {
 
     pub(super) fn readlane(&mut self, i: &Instr) -> Result<(), Error> {
         let d = i.bits(7, 0);
-        if d >= 106 && !self.h39_vcc_dest(d) && !self.h44_vcc_dest(d) {
+        let vcc64 = self.h45_vcc64(d);
+        if d >= 106 && !self.h39_vcc_dest(d) && !vcc64 && !self.h44_vcc_dest(d) {
             return err(format!("V_READLANE_B32 into special register {d} is not written yet"));
         }
         let Operand::Vgpr(v) = i.src(40, 32) else { return err(format!("V_READLANE_B32 from {:?} is not written yet", i.src(40, 32))) };
         let v = v as u32;
         let sel = i.src(49, 41);
         let k = self.lane_const(sel);
-        if let Some(slot) = k.and_then(|k| self.slot(v, k, false)) {
+        let slot = k.and_then(|k| self.slot(v, k, false));
+        if vcc64 && !slot.is_some_and(|s| matches!(self.s[s as usize], S::Mask(_) | S::MaskHi(_))) {
+            self.h45_vcc64_dest(d);
+        }
+        if let Some(slot) = slot {
             match self.s[slot as usize].clone() {
                 S::Value | S::Group(_) => {
                     let e = self.u(Operand::Sgpr(slot as u8))?;
@@ -584,12 +589,14 @@ impl Tx {
                     self.set_mask(d, id);
                     return Ok(());
                 }
-                S::Mask(id) if self.h101_pair_slot() && d < 106 => {
+                S::Mask(id) if self.h101_pair_slot() && (d < 106 || self.h45_vcc64(d)) => {
                     self.sset(d, S::Mask(id));
-                    self.h101_restored.insert(d);
+                    if d < 106 {
+                        self.h101_restored.insert(d);
+                    }
                     return Ok(());
                 }
-                S::MaskHi(id) if self.h101_pair_slot() && d < 106 => {
+                S::MaskHi(id) if self.h101_pair_slot() && (d < 106 || self.h45_vcc64(d)) => {
                     self.sset(d, S::MaskHi(id));
                     return Ok(());
                 }
@@ -600,7 +607,7 @@ impl Tx {
                 }
             }
         }
-        if d >= 106 {
+        if d >= 106 && !self.h39_vcc_dest(d) && !self.h44_vcc_dest(d) {
             return err(format!("V_READLANE_B32 into special register {d} is not written yet"));
         }
         if self.lanes_differ(v) {

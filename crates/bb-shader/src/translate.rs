@@ -83,6 +83,8 @@ pub mod h58;
 mod h57;
 #[path = "h59.rs"]
 pub mod h59;
+#[path = "h116.rs"]
+mod h116;
 #[path = "h60.rs"]
 mod h60;
 #[path = "h61.rs"]
@@ -113,6 +115,12 @@ mod h99;
 mod h104;
 #[path = "h101.rs"]
 mod h101;
+#[path = "h110.rs"]
+pub(crate) mod h110;
+#[path = "h113.rs"]
+mod h113;
+#[path = "h117.rs"]
+mod h117;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -255,6 +263,18 @@ impl Expr {
     }
 }
 
+fn join_why(n: usize, a: &S, b: &S) {
+    static WHICH: std::sync::OnceLock<Option<Option<usize>>> = std::sync::OnceLock::new();
+    let which = WHICH.get_or_init(|| {
+        std::env::var("BLACKBEBE_JOIN_WHY").ok().map(|v| if v == "all" { None } else { v.trim_start_matches('s').parse().ok() })
+    });
+    if let Some(w) = which {
+        if w.is_none_or(|w| w == n) {
+            eprintln!("JOIN s{n}: {a:?} | {b:?} -> Unknown");
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum S {
     Unknown,
@@ -306,6 +326,7 @@ pub struct Translation {
     pub word_reads: BTreeMap<usize, WordReads>,
     pub runs: u32,
     wave_lanes: bool,
+    pub(crate) early_depth: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,6 +453,7 @@ struct Tx {
     h65: h65::H65,
     h70: h70::H70,
     h77: h77::H77,
+    h113: h113::H113,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -527,6 +549,7 @@ struct LoopCx {
     first_lanes: Vec<(usize, u32)>,
     once: Option<usize>,
     h99: Vec<h99::Join>,
+    h110_guarded: bool,
 }
 
 struct LoopOut {
@@ -1120,7 +1143,7 @@ impl Tx {
             "V_READFIRSTLANE_B32" => {
                 let src = i.src(8, 0);
                 let d = i.bits(24, 17);
-                if d >= 106 && !self.h44_vcc_dest(d) {
+                if d >= 106 && !self.h39_vcc_dest(d) && !self.h44_vcc_dest(d) {
                     return err(format!("V_READFIRSTLANE_B32 into special register {d} is not written yet"));
                 }
                 let uniform = match src {
@@ -1150,7 +1173,7 @@ impl Tx {
                     (_, _) if self.h18_vcc_copy(d, src) => {}
                     (_, _) if self.h39_vcc_copy(d, src) => {}
                     (_, _) if self.h70_vcc_copy(d, src) => {}
-                    (_, _) if (d < 106 || self.h47_scc_into_vcc(d) || self.h45_vcc(d)) && matches!(src, Operand::Scc) => {
+                    (_, _) if matches!(src, Operand::Scc) && (d < 106 || self.h47_scc_into_vcc(d) || self.h45_vcc(d) || self.h45_vcc64_dest(d)) => {
                         self.check_scc()?;
                         self.line(format!("s{d} = scc;"));
                         self.declare_s(d);
@@ -1573,7 +1596,7 @@ impl Tx {
                 }
                 let carry = if add { format!("(({t} >> 32) != 0)") } else { format!("({t} > uint64_t({p}))") };
                 let (carry, uniform) = if self.masked { (format!("(bb_ex && {carry})"), uniform_in && cu && self.ex_uniform) } else { (carry, uniform_in && cu) };
-                if sdst == 126 || (sdst >= 106 && sdst != 106 && !self.h45_vcc(sdst)) {
+                if sdst == 126 || (sdst >= 106 && sdst != 106 && !self.h39_vcc_dest(sdst)) {
                     return err(format!("{} carry into special register {sdst} is not written yet", i.name));
                 }
                 let id = self.new_mask(uniform);
@@ -1844,7 +1867,7 @@ impl Tx {
                 if self.h37_brev_const(i.name, d, v) {
                     return Ok(());
                 }
-                if d >= 106 {
+                if d >= 106 && !self.h39_vcc_dest(d) && !self.h44_vcc_dest(d) {
                     return err(format!("{} into special register {d} is not written yet", i.name));
                 }
                 self.sset(d, S::Const(v));
@@ -1865,7 +1888,7 @@ impl Tx {
             "S_SEXT_I32_I16" => format!("uint(int({x} << 16u) >> 16)"),
             _ => format!("uint(abs(int({x})))"),
         };
-        if d >= 106 {
+        if d >= 106 && !self.h39_vcc_dest(d) && !self.h44_vcc_dest(d) {
             return err(format!("{} into special register {d} is not written yet", i.name));
         }
         self.line(format!("s{d} = {e};"));
@@ -2221,11 +2244,13 @@ impl Tx {
             }
             let f = self.exec_facts();
             let masked = self.masked;
-            if let Some(g) = self.guards.iter().find(|g| !(masked && (f.lies_within(**g) || self.ex_within(**g)))) {
+            let bad: Vec<(usize, u32)> = self.guards.iter().copied().enumerate().filter(|(_, g)| !(masked && (f.lies_within(*g) || self.ex_within(*g)))).collect();
+            if let Some((_, g)) = bad.into_iter().find(|(p, _)| !self.h113_allows(*p, i)) {
                 let ex = if masked { self.ex_id.map(|e| format!("lm{e}")).unwrap_or("?".into()) } else { "every lane".into() };
                 return err(format!("{} runs in lanes outside lm{g}, which a branch on some lane of it may have left (EXEC {ex}): not written yet", i.name));
             }
-            if let Some((_, a)) = self.allow.iter().find(|(_, a)| !(masked && (f.lies_within(*a) || self.ex_within(*a) || self.h34_quads_of(*a) || self.h57_quads_in_loop(*a)))) {
+            let bad: Vec<(usize, u32)> = self.allow.iter().copied().filter(|(_, a)| !(masked && (f.lies_within(*a) || self.ex_within(*a) || self.h34_quads_of(*a) || self.h57_quads_in_loop(*a)))).collect();
+            if let Some((_, a)) = bad.iter().find(|(_, a)| !self.h113_allows_end(*a, i)) {
                 self.h57_trace("allowed", *a);
                 return err(format!("{} runs in lanes outside lm{a} after a jump forward taken when no lane of it is on: not written yet", i.name));
             }
@@ -2672,7 +2697,7 @@ impl Tx {
         }
         if d == 126 {
             self.set_exec_f(format!("lm{id}"), u, false, f)?;
-        } else if d >= 106 && d != 106 {
+        } else if d >= 106 && d != 106 && !self.h39_vcc_dest(d) {
             return err(format!("{} into special register {d} is not written yet", i.name));
         } else {
             self.set_mask(d, id);
@@ -3129,7 +3154,7 @@ impl Tx {
             o => return err(format!("{o}_SAVEEXEC_B64 is not written yet")),
         };
         let f = if i.name.starts_with("S_AND_SAVEEXEC") { self.h35_refine("S_AND", self.mref(i.src(7, 0)), self.mref(Operand::ExecLo), &fx, &fex, f) } else { f };
-        if d >= 106 && !self.h39_vcc_dest(d) {
+        if d >= 106 && !self.h39_vcc_dest(d) && !(d == 106 && self.h45_vcc64(d)) {
             return err(format!("{} into special register {d} is not written yet", i.name));
         }
         let saved = match (self.masked, self.ex_id) {
@@ -3343,7 +3368,7 @@ impl Tx {
                 let mh = self.s[107].clone();
                 self.s[106] = saved.3;
                 self.s[107] = saved.4;
-                if sdst >= 106 {
+                if sdst >= 106 && !(self.wave32 && self.h39_vcc_dest(sdst)) {
                     return err(format!("{} SDWA into special register {sdst} is not written yet", i.name));
                 }
                 self.sset(sdst, m);
@@ -3401,7 +3426,7 @@ impl Tx {
             if self.stage == Stage::Mesh {
                 self.mesh_point();
             }
-            if let Some(next) = self.h59_step(code, k)? {
+            if let Some(next) = self.h59_step(code, index, k)? {
                 k = next;
                 continue;
             }
@@ -3424,6 +3449,9 @@ impl Tx {
                 continue;
             }
             let i = &code[k];
+            if is_branch(i.name) {
+                self.h113_jump(code, index, k)?;
+            }
             if i.name == "S_BRANCH" {
                 match branch_target(index, i) {
                     Some(t) if t == k + 1 => {
@@ -3462,6 +3490,10 @@ impl Tx {
                 continue;
             }
             if self.h47_xor_spread(code, index, k).map_err(|e| Error(format!("+{:#x} {}: {}", i.at, i.name, e.0)))? {
+                k += 1;
+                continue;
+            }
+            if self.h113_scc_read(code, index, k).map_err(|e| Error(format!("+{:#x} {}: {}", i.at, i.name, e.0)))? {
                 k += 1;
                 continue;
             }
@@ -3526,7 +3558,24 @@ impl Tx {
                     Cond::Any { id, if_some: false } if has_else => ("true".into(), Some(id)),
                     Cond::Any { id, if_some: false } => {
                         let b = k;
-                        k = self.maybe_skipped(code, index, Inner::Code(k + 1, t), id, None, i)?;
+                        if let Some(x) = h110::escape_end(code, index, k, t, hi) {
+                            let snap = self.clone();
+                            match self.maybe_skipped(code, index, Inner::Code(k + 1, t), id, None, i) {
+                                Ok(next) => k = next,
+                                Err(e) if !h110::escape_stop(code, index, &e, b, t, hi) => return Err(e),
+                                Err(_) => {
+                                    *self = snap;
+                                    let arms = h110::Arms { then: (k + 1, x), els: (t, x), next: x };
+                                    k = match self.if_else_arms(code, index, k, t, hi, "true".into(), Some(id), Some(arms))? {
+                                        Some(next) => next,
+                                        None => return Ok(Flow::Dead),
+                                    };
+                                    continue;
+                                }
+                            }
+                        } else {
+                            k = self.maybe_skipped(code, index, Inner::Code(k + 1, t), id, None, i)?;
+                        }
                         self.h39_nand_skipped(code, index, b, t, id);
                         self.h26_landed(code, index, b, t);
                         continue;
@@ -3541,7 +3590,16 @@ impl Tx {
                         }
                     }
                 }
-                k = match self.if_else(code, index, k, t, hi, c, skip)? {
+                let ext = if has_else { None } else { h110::escape_end(code, index, k, t, hi) };
+                let snap = ext.map(|_| (self.clone(), c.clone()));
+                let r = match (self.if_else(code, index, k, t, hi, c, skip), snap, ext) {
+                    (Err(e), Some((s, c)), Some(x)) if h110::escape_stop(code, index, &e, k, t, hi) => {
+                        *self = s;
+                        self.if_else_arms(code, index, k, t, hi, c, skip, Some(h110::Arms { then: (k + 1, x), els: (t, x), next: x }))
+                    }
+                    (r, _, _) => r,
+                };
+                k = match r? {
                     Some(next) => next,
                     None => return Ok(Flow::Dead),
                 };
@@ -3554,7 +3612,9 @@ impl Tx {
             }
             if t > hi && self.loops.is_empty() {
                 if let Cond::Any { id, if_some: false } = cond {
+                    let h113 = self.h113_skip_before(code, index, k, id, t);
                     self.skip_until(id, t);
+                    self.h113_skip_after(h113, t);
                     k += 1;
                     continue;
                 }
@@ -3576,7 +3636,18 @@ impl Tx {
                 k += 1;
                 continue;
             }
-            return err(format!("+{:#x} {}: a branch outside its region (backward or out) is not written yet", i.at, i.name));
+            let at = (i.at, i.name);
+            if t > hi {
+                match self.h110_into_later(code, index, k, t, hi, cond)? {
+                    Some(Some(next)) => {
+                        k = next;
+                        continue;
+                    }
+                    Some(None) => return Ok(Flow::Dead),
+                    None => {}
+                }
+            }
+            return err(format!("+{:#x} {}: a branch outside its region (backward or out) is not written yet", at.0, at.1));
         }
         Ok(if k > hi { Flow::Jumps(k) } else { Flow::Falls })
     }
@@ -3666,10 +3737,25 @@ impl Tx {
     }
 
     fn if_else(&mut self, code: &[Instr], index: &At, k: usize, t: usize, hi: usize, cond: String, skip: Option<u32>) -> Result<Option<usize>, Error> {
-        let mut else_end = (t > k + 1 && code[t - 1].name == "S_BRANCH").then(|| branch_target(index, &code[t - 1])).flatten().map(|j| if j > hi && goes_to(code, index, hi, j) { hi } else { j }).filter(|j| *j >= t && *j <= hi);
-        let then_end = if else_end.is_some() { t - 1 } else { t };
+        self.if_else_arms(code, index, k, t, hi, cond, skip, None)
+    }
+
+    fn if_else_arms(&mut self, code: &[Instr], index: &At, k: usize, t: usize, hi: usize, cond: String, skip: Option<u32>, arms: Option<h110::Arms>) -> Result<Option<usize>, Error> {
+        let else_end = match arms {
+            Some(_) => None,
+            None => (t > k + 1 && code[t - 1].name == "S_BRANCH").then(|| branch_target(index, &code[t - 1])).flatten().map(|j| if j > hi && goes_to(code, index, hi, j) { hi } else { j }).filter(|j| *j >= t && *j <= hi),
+        };
+        let (then_lo, then_end) = match arms {
+            Some(a) => a.then,
+            None => (k + 1, if else_end.is_some() { t - 1 } else { t }),
+        };
+        let mut else_rng: Option<(usize, usize)> = match arms {
+            Some(a) => Some(a.els),
+            None => else_end.map(|j| (t, j)),
+        };
         let before = self.path();
-        let h99 = self.h99_if_start(skip, &cond, else_end.is_some());
+        let h113_true = cond == "true" && skip.is_none();
+        let h99 = self.h99_if_start(skip, &cond, else_rng.is_some());
         let h33_plain = skip.is_none() && self.loops.is_empty() && !self.h24_first_lane() && !self.wave_branches;
         let fell = if skip.is_none() { self.h57_fall_mask(&code[k]) } else { None };
         self.depth += 1;
@@ -3679,21 +3765,21 @@ impl Tx {
         self.h57_fell(fell);
         let h40 = self.h40_then();
         let then_live = match skip {
-            None => match self.block(code, index, k + 1, then_end)? {
+            None => match self.block(code, index, then_lo, then_end)? {
                 Flow::Falls => true,
                 Flow::Dead => false,
-                Flow::Jumps(j) if else_end.is_none() && j > t && j <= hi => {
-                    else_end = Some(j);
+                Flow::Jumps(j) if arms.is_none() && else_rng.is_none() && j > t && j <= hi => {
+                    else_rng = Some((t, j));
                     true
                 }
-                Flow::Jumps(j) if else_end.is_none() && self.h47_jump_to_end(code, index, t, hi, j) => {
-                    else_end = Some(hi);
+                Flow::Jumps(j) if arms.is_none() && else_rng.is_none() && self.h47_jump_to_end(code, index, t, hi, j) => {
+                    else_rng = Some((t, hi));
                     true
                 }
                 Flow::Jumps(_) => return err(format!("+{:#x} a jump out of more than one loop is not written yet", code[k].at)),
             },
             Some(m) => {
-                self.maybe_skipped(code, index, Inner::Code(k + 1, then_end), m, else_end.map(|j| (t, j)), &code[k])?;
+                self.maybe_skipped(code, index, Inner::Code(then_lo, then_end), m, else_rng, &code[k])?;
                 true
             }
         };
@@ -3703,25 +3789,32 @@ impl Tx {
         let h99_then = self.h99_count();
         self.set_path(&before);
         let mut here_live = true;
-        if let Some(j) = else_end {
+        if let Some((lo, j)) = else_rng {
             self.line("} else {".into());
-            here_live = self.block(code, index, t, j)?.live(code[k].at)?;
+            here_live = self.block(code, index, lo, j)?.live(code[k].at)?;
         }
         let here = self.path();
         let h99_here = self.h99_count();
         self.h44_else_end();
-        let next = else_end.unwrap_or(t);
+        let next = match arms {
+            Some(a) => a.next,
+            None => else_rng.map(|r| r.1).unwrap_or(t),
+        };
         match (then_live, here_live) {
             (true, true) => {
                 let (after_then, here) = self.h9_one_sided(code[k].at, after_then, here);
-                let here = self.h39_nand_join(code, index, k, t, skip.is_none() && else_end.is_none(), &after_then, here);
-                let h99_ways = [(after_then.ex.clone(), h99_then, true), (here.ex.clone(), h99_here, else_end.is_some())];
+                let here = self.h39_nand_join(code, index, k, t, skip.is_none() && else_rng.is_none(), &after_then, here);
+                let h99_ways = [(after_then.ex.clone(), h99_then, true), (here.ex.clone(), h99_here, else_rng.is_some())];
                 self.h33.joining = h33_plain;
+                self.h113.plain = skip.is_none() && self.loops.is_empty() && !self.h24_first_lane();
+                self.h113.true_if = h113_true;
                 self.h65.joining = skip.is_some() && self.loops.is_empty() && !self.h24_first_lane() && !self.wave_branches;
                 self.h77_at(code, index, next);
                 self.h83_at(code, index, next);
                 let joined = self.join_n(&[after_then, here], None, None, u32::MAX);
                 self.h77_done();
+                self.h113.plain = false;
+                self.h113.true_if = false;
                 self.h33.joining = false;
                 self.h65.joining = false;
                 let (_, fix, after) = joined?;
@@ -3731,7 +3824,7 @@ impl Tx {
                     self.body.insert_str(then_at, &text);
                 }
                 if !fix[1].is_empty() {
-                    if else_end.is_none() {
+                    if else_rng.is_none() {
                         self.line("} else {".into());
                     }
                     for l in &fix[1] {
@@ -3772,6 +3865,7 @@ impl Tx {
         let first = self.masks.len() as u32;
         let glen = self.guards.len();
         self.guards.push(m);
+        let h113 = self.h113_enter(code, index, &inner, m, alt.is_none(), i);
         self.h65_block(true);
         let nlen = self.nonempty.len();
         self.nonempty.push(m);
@@ -3782,6 +3876,7 @@ impl Tx {
             Inner::Loop(head, latch, hi) => self.lp(code, index, head, head, latch, hi).map(|next| (true, next)),
         };
         self.guards.truncate(glen);
+        let h113_used = self.h113_leave(h113);
         self.h65_block(false);
         self.nonempty.truncate(nlen);
         let (live, next) = r?;
@@ -3840,6 +3935,7 @@ impl Tx {
                             (Some(p), _) => p,
                             (None, Some(p)) => *p,
                             (None, None) => {
+                                self.h113_trace_partial(n, c, m, first, &start.s);
                                 let p = self.new_mask(false);
                                 self.mfacts[p as usize] = MaskFacts { within: Vec::new(), none: false, known: self.h35_known_of(self.mfacts[c as usize].known, Some(m)), split: None, quad: false };
                                 lines.push(format!("lm{p} = lm{c};"));
@@ -3873,6 +3969,9 @@ impl Tx {
         }
         if self.f16_rtz != start.rtz {
             self.f16_rtz = None;
+        }
+        if h113_used {
+            self.line(format!("if (!lm{m}) discard;"));
         }
         for l in lines {
             self.line(l);
@@ -4036,6 +4135,7 @@ impl Tx {
         };
         let ex = if self.masked { self.ex_id } else { None };
         let state = self.path();
+        let guarded_now = (self.guards.len(), self.discarding, self.div_depth);
         let l = self.loops.last_mut().unwrap();
         if let Some(Cond::Any { id, .. }) = cond {
             if let Some(gs) = inner {
@@ -4045,6 +4145,9 @@ impl Tx {
             l.divergent = true;
         }
         let marker = format!("/*{}_{}{}*/", l.out, if normal { "n" } else { "" }, l.breaks.len() + l.nbreaks.len());
+        if !normal && (guarded_now.0 != l.guards_at || guarded_now.1 != 0 || guarded_now.2 != l.div_at) {
+            l.h110_guarded = true;
+        }
         if normal {
             l.nbreaks.push((marker.clone(), state));
         } else {
@@ -4103,7 +4206,7 @@ impl Tx {
             normal.push((format!("/*{}_latch*/", l.out), n));
         }
         if exit > hi && !normal.is_empty() {
-            return err(format!("+{:#x}: a jump out of more than one loop is not written yet", b.at));
+            return self.h110_breaks(code, index, &l, normal, exit, latch, b);
         }
         if normal.is_empty() && l.breaks.is_empty() {
             return err(format!("+{:#x}: a loop with no way out", b.at));
@@ -4569,6 +4672,11 @@ impl Tx {
             joined.push((a, paths.iter().map(|q| of(q, u).map(Side::Id).unwrap_or(Side::All)).collect()));
             allow.push((u, a));
             allow_fix.push((a, u));
+            if self.h113.true_if {
+                if let Some(x) = of(&paths[0], u) {
+                    self.h113.alias.insert(a, x);
+                }
+            }
         }
         for (p, sides) in &joined {
             self.mdef[*p as usize] = MDef::Phi(sides.iter().map(|x| match x {
@@ -4621,9 +4729,11 @@ impl Tx {
             ngg.join(&p.ngg.0);
         }
         let out = PathEnd { s: self.s.clone(), u: self.uniform.clone(), ex, rtz, ngg: ngg::NggPath(ngg), h23: self.h23.cur.clone(), h54: self.h54.clone(), h57: self.h57.on.clone(), h60: self.h60.tags.clone() };
+        let h113 = self.h113_split_join(paths, &joined);
         let mut fix = Vec::new();
-        for p in paths {
+        for (n, p) in paths.iter().enumerate() {
             let mut f = self.fixups_to(&p.s, &out.s)?;
+            f.extend(h113[n].iter().cloned());
             for (a, u) in &allow_fix {
                 f.push(format!("lm{a} = {};", of(p, *u).map(|x| format!("lm{x}")).unwrap_or("true".into())));
             }
@@ -4689,9 +4799,11 @@ impl Tx {
                                 self.s[n + 1] = S::MaskHi(p);
                             }
                         }
+                        _ if first.as_ref().is_some_and(|f| self.h114_mask_join(n, end, f, other)) => {}
                         _ => {
                             for k in n..end {
                                 if self.s[k] != other[k] {
+                                    join_why(k, &self.s[k], &other[k]);
                                     self.s[k] = S::Unknown;
                                 }
                             }
@@ -4708,6 +4820,7 @@ impl Tx {
                     self.sgprs_used = self.sgprs_used.max(n as u32 + 1);
                     S::Value
                 } else {
+                    join_why(n, &self.s[n], &other[n]);
                     S::Unknown
                 };
             }
@@ -6242,7 +6355,7 @@ pub fn translate_exports(stage: Stage, code: &[Instr], user: &[(u8, u8)], export
 
 pub fn translate_exports_wave(stage: Stage, code: &[Instr], user: &[(u8, u8)], exports: Option<Exports>, ps_wave32: Option<bool>) -> Result<Translation, Error> {
     let chain = || {
-        let first = exports_tx(stage, code, user, exports, false);
+        let first = h45::wave64_try(stage == Stage::Pixel && ps_wave32 == Some(true), || exports_tx(stage, code, user, exports, false));
         let r = match first {
             Err(e) if stage == Stage::Pixel && ps_wave32 == Some(true) => exports_tx(stage, code, user, exports, true).map_err(|e2| if e2.0 == e.0 { e } else { e2 }),
             r => r,
@@ -6253,7 +6366,10 @@ pub fn translate_exports_wave(stage: Stage, code: &[Instr], user: &[(u8, u8)], e
     let h9 = || h9::retry(h6(), h6);
     let h20 = || h20::retry(h9(), h9);
     let h77 = || h77::retry(h20(), h20);
-    h83::retry(h77(), h77)
+    let h83 = || h83::retry(h77(), h77);
+    let h110 = || h110::retry(h83(), h83);
+    let h114 = || h83::h114_retry(h110(), h110);
+    h113::retry(h114(), h114)
 }
 
 pub fn cvt_i32_f32(x: &str) -> String {
@@ -6310,6 +6426,11 @@ fn exports_tx_opts(stage: Stage, code: &[Instr], user: &[(u8, u8)], exports: Opt
     tx.vgprs = entry.loads.iter().map(|(v, _)| v + 1).max().unwrap_or(0).max(if entry43.instance { 4 } else { 0 });
     tx.h30 = entry;
     tx.h43 = entry43;
+    if stage == Stage::Pixel {
+        if let Some(e) = exports {
+            h117::early_depth(e.db_shader_control).map_err(Error)?;
+        }
+    }
     run(tx, code)
 }
 
@@ -6503,7 +6624,10 @@ pub fn translate_compute_wave(code: &[Instr], rsrc2: u32, numthreads: [u32; 3], 
     let h9 = || h9::retry(h6(), h6);
     let h20 = || h20::retry(h9(), h9);
     let h77 = || h77::retry(h20(), h20);
-    h83::retry(h77(), h77)
+    let h83 = || h83::retry(h77(), h77);
+    let h110 = || h110::retry(h83(), h83);
+    let h114 = || h83::h114_retry(h110(), h110);
+    h113::retry(h114(), h114)
 }
 
 fn compute_tx(code: &[Instr], rsrc2: u32, numthreads: [u32; 3], wave32: bool, root_table: bool, wave_branches: bool) -> Result<Translation, Error> {
@@ -6640,6 +6764,7 @@ fn new_tx(stage: Stage, s: Vec<S>, uniform: Vec<bool>, user_base: u8) -> Tx {
         h60: h60::H60::default(),
         h65: h65::H65::new(h9::H9::new().on),
         h70: h70::H70::default(),
+        h113: h113::H113::default(),
         h77: h77::H77::default(),
     }
 }
@@ -6660,6 +6785,7 @@ fn run(mut tx: Tx, code: &[Instr]) -> Result<Translation, Error> {
     let after = |e: Error| Error(format!("+{end:#x} after the last instruction: {}", e.0));
     let r = (|| {
         tx.block(code, &index, 0, code.len())?;
+        tx.h113_finish(code.len()).map_err(after)?;
         tx.finish_exports().map_err(after)?;
         check_dynamic(&tx.resources).map_err(after)?;
         Ok(emit(tx))
@@ -6872,6 +6998,7 @@ fn emit(tx: Tx) -> Translation {
         word_reads: tx.word_reads,
         runs: tx.runs.len() as u32,
         wave_lanes: tx.wave_lanes,
+        early_depth: tx.stage == Stage::Pixel && tx.exports.is_some_and(|e| h117::early_depth(e.db_shader_control) == Ok(true)),
     }
 }
 
@@ -7152,8 +7279,9 @@ impl Translation {
                 }
                 h.push_str(&self.sys_fields());
                 let face = if self.regs.contains("bb_face") { ", bool bb_face : SV_IsFrontFace" } else { "" };
+                let early = if self.early_depth { "[earlydepthstencil]\n" } else { "" };
                 let _ = writeln!(h, "}};
-PsOut main(PsIn input{face}) {{
+{early}PsOut main(PsIn input{face}) {{
 {}{}    uint m0 = 0u;", self.decl, self.regs);
                 h.push_str(&self.body);
                 let _ = writeln!(h, "    PsOut o;");

@@ -32,6 +32,7 @@ pub mod pix;
 pub mod placement;
 mod overlay;
 pub mod present;
+pub mod prewarm;
 pub mod probe;
 pub mod pso;
 pub mod query;

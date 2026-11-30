@@ -171,7 +171,7 @@ mod tests {
         let h = run(&w, [32, 1, 1], true).unwrap();
         assert!(h.contains(")) { return; }") && h.contains("WaveActiveAnyTrue(") && h.contains("[WaveSize(32)]"), "{h}");
         compiles("end_jump", &h);
-        let e = super::without(|| run(&w, [32, 1, 1], true)).unwrap_err();
+        let e = super::without(|| crate::translate::h110::without(|| run(&w, [32, 1, 1], true))).unwrap_err();
         assert!(e.contains("runs in lanes outside"), "{e}");
         assert!(run(&w, [48, 1, 1], true).is_err());
     }

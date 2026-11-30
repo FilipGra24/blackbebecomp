@@ -59,6 +59,26 @@ pub(super) fn mimg_addr(i: &Instr) -> Vec<u32> {
 }
 
 thread_local! {
+    static VCC64_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WAVE32_CODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn wave64_try<T>(wave32_code: bool, f: impl FnOnce() -> T) -> T {
+    let prev = WAVE32_CODE.with(|c| c.replace(wave32_code));
+    let r = f();
+    WAVE32_CODE.with(|c| c.set(prev));
+    r
+}
+
+#[cfg(test)]
+pub(crate) fn without_vcc64<T>(f: impl FnOnce() -> T) -> T {
+    VCC64_OFF.with(|o| o.set(true));
+    let r = f();
+    VCC64_OFF.with(|o| o.set(false));
+    r
+}
+
+thread_local! {
     static CUBE_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -84,6 +104,29 @@ impl Tx {
     pub(super) fn h45_vcc(&self, d: u32) -> bool {
         static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         self.stage == Stage::Pixel && self.wave32 && (d == 106 || d == 107) && *ENV.get_or_init(|| std::env::var_os("BLACKBEBE_H45_VCC_OFF").is_none())
+    }
+
+    pub(super) fn h45_vcc64(&self, d: u32) -> bool {
+        static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static PART4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        matches!(self.stage, Stage::Pixel | Stage::Compute)
+            && !self.wave32
+            && (d == 106 || d == 107)
+            && !VCC64_OFF.with(|o| o.get())
+            && !WAVE32_CODE.with(|c| c.get())
+            && *ENV.get_or_init(|| std::env::var("BLACKBEBE_H111_VCC64_OFF").as_deref() != Ok("1"))
+            && *PART4.get_or_init(|| std::env::var_os("BLACKBEBE_H45_VCC_OFF").is_none())
+    }
+
+    pub(super) fn h45_vcc64_dest(&mut self, d: u32) -> bool {
+        if !self.h45_vcc64(d) {
+            return false;
+        }
+        let other = d ^ 1;
+        if matches!(self.s[other as usize], super::S::Mask(_) | super::S::MaskHi(_)) {
+            self.sset(other, super::S::Unknown);
+        }
+        true
     }
 
     pub(super) fn h45_lp_at(&mut self, code: &[Instr], index: &At, head: usize, entry: usize, latch: usize, hi: usize) -> Result<usize, Error> {
@@ -267,6 +310,109 @@ mod loop_tests {
         assert!(e.contains("carry into special register 107"), "{e}");
     }
 
+    const ATTR: [u32; 3] = [0xC99C0700, 0xC99D0701, 0x7ECE0F67];
+    const CMP: u32 = 0x7D0ACE81;
+    const EXP: [u32; 3] = [0xF800180F, 0x03020100, 0xBF810000];
+
+    fn wave64(parts: &[&[u32]]) -> Result<String, String> {
+        ps_wave(&parts.concat(), false)
+    }
+
+    #[test]
+    fn numbers_in_the_halves_of_vcc_of_wave64_pixel_code() {
+        let body = [
+            CMP,
+            0x876B830B,
+            0xBEEB03FD,
+            0xBF01806B,
+            0x854A80C1,
+            0xBEAB036B,
+            0xBEEA03FF, 0x3F62DFCF,
+            0x7E00024A,
+            0x7E02022B,
+            0x1004006A,
+        ];
+        let h = wave64(&[&ATTR, &body, &EXP]).unwrap();
+        assert!(h.contains("s107 = scc;") && h.contains("int(s107) != int(0u)") && h.contains("s43 = s107;"), "{h}");
+        assert!(h.contains("0x3f62dfcf") || h.contains(&0x3F62DFCFu32.to_string()), "{h}");
+        compiles("vcc64", &h);
+        let e = super::without_vcc64(|| wave64(&[&ATTR, &body, &EXP])).unwrap_err();
+        assert!(e.contains("S_AND_B32 into special register 107"), "{e}");
+    }
+
+    #[test]
+    fn a_lane_mask_in_vcc_of_wave64_pixel_code_is_the_pair() {
+        let cnd = 0x02040300;
+        let vccz = [0xBF860001, 0xBE850381];
+        let e = wave64(&[&ATTR, &[CMP, 0x1004006A], &EXP]).unwrap_err();
+        assert!(e.contains("holds a lane mask where a value is read"), "{e}");
+        let e = wave64(&[&ATTR, &[CMP, 0xBEAB036B, 0x7E02022B], &EXP]).unwrap_err();
+        assert!(e.contains("s43 holds Unknown"), "{e}");
+        for half in [0x876B830B, 0x876A830B] {
+            let e = wave64(&[&ATTR, &[CMP, half, cnd], &EXP]).unwrap_err();
+            assert!(e.contains("V_CNDMASK_B32: VCC holds") && e.contains("where a lane mask is read"), "{e}");
+            let e = wave64(&[&ATTR, &[CMP, half], &vccz, &EXP]).unwrap_err();
+            assert!(e.contains("VCC holds") && e.contains("where a lane mask is read"), "{e}");
+            let other = if half == 0x876B830B { 0x1004006A } else { 0x1004006B };
+            let e = wave64(&[&ATTR, &[CMP, half, other], &EXP]).unwrap_err();
+            assert!(e.contains("V_MUL_F32: s10") && e.contains("holds Unknown where a value is read"), "{e}");
+            let h = wave64(&[&ATTR, &[CMP, half, CMP, cnd], &EXP]).unwrap();
+            compiles("vcc64_again", &h);
+        }
+        wave64(&[&ATTR, &[CMP, cnd], &EXP]).unwrap();
+        wave64(&[&ATTR, &[CMP], &vccz, &EXP]).unwrap();
+    }
+
+    #[test]
+    fn saveexec_into_vcc_of_wave64_pixel_code() {
+        let body = [
+            CMP,
+            0xBE94046A,
+            0xBEEA2414,
+            0x7E040300,
+            0xBEFE046A,
+            0x02040300,
+        ];
+        let h = wave64(&[&ATTR, &body, &EXP]).unwrap();
+        compiles("vcc64_saveexec", &h);
+        let mut hi = body;
+        hi[2] = 0xBEEB2414;
+        let e = wave64(&[&ATTR, &hi, &EXP]).unwrap_err();
+        assert!(e.contains("into special register 107"), "{e}");
+    }
+
+    #[test]
+    fn vcc_spilled_and_read_back_in_wave64_pixel_code() {
+        let spill = [0xD76100FF, 0x00010E6A, 0xD76100FF, 0x0001106B];
+        let clobber = [0xBEEA030B, 0xBEEB030B];
+        let lo = [0xD760006A, 0x00010FFF];
+        let hi = [0xD760006B, 0x000111FF];
+        let cnd = [0x02040300];
+        let h = wave64(&[&ATTR, &[CMP], &spill, &clobber, &lo, &hi, &cnd, &EXP]).unwrap();
+        compiles("vcc64_spill", &h);
+        let h = wave64(&[&ATTR, &[CMP], &spill, &clobber, &hi, &lo, &cnd, &EXP]).unwrap();
+        compiles("vcc64_spill2", &h);
+        assert!(wave64(&[&ATTR, &[CMP], &spill, &clobber, &lo, &cnd, &EXP]).is_err());
+        let lo_from_8 = [0xD760006A, 0x000111FF];
+        let hi_from_7 = [0xD760006B, 0x00010FFF];
+        assert!(wave64(&[&ATTR, &[CMP], &spill, &clobber, &lo_from_8, &hi_from_7, &cnd, &EXP]).is_err());
+        let h = wave64(&[&ATTR, &[0xBEEA030B, 0xD76100FF, 0x00010E6A, 0xBEEA0380, 0xD760006A, 0x00010FFF, 0x7E04026A], &EXP]).unwrap();
+        compiles("vcc64_spill_number", &h);
+    }
+    #[test]
+    fn wave32_mask_negated_into_vcc_hi_and_first_lane_into_vcc_lo() {
+        let not = [CMP, 0xBEEB076A, 0xD5010000, 0x01ADE480];
+        let h = ps(&[&ATTR[..], &not, &EXP].concat()).unwrap();
+        assert!(h.contains(" = !lm"), "{h}");
+        compiles("not_vcc_hi", &h);
+        assert!(wave64(&[&ATTR, &not, &EXP]).is_err());
+        let first = [0x7ED0020B, 0x7ED40568, 0x7E00026A];
+        for h in [ps(&[&ATTR[..], &first, &EXP].concat()).unwrap(), wave64(&[&ATTR, &first, &EXP]).unwrap()] {
+            assert!(h.contains("s106 = v104;") && h.contains("v0 = s106;"), "{h}");
+            compiles("first_vcc_lo", &h);
+        }
+    }
+
     #[test]
     fn address_registers_of_an_image_instruction() {
         let one = |w: &[u32]| {
@@ -345,6 +491,37 @@ mod tests {
         c.push(0xBF810000);
         let ins = crate::decode::decode(&words(&c)).map_err(|e| e.what)?;
         translate_compute(&ins, RSRC2, [64, 1, 1]).map_err(|e| e.0)
+    }
+
+    #[test]
+    fn numbers_in_vcc_of_wave64_compute_code() {
+        let cnd = 0x02040300;
+        let t = cs(&[0xB06A1234, 0xBEEB0380, cnd]).unwrap();
+        let h = t.hlsl(0);
+        assert!(h.contains("4660u"), "{h}");
+        let e = cs(&[0x7D0A0081, 0xB06A1234, cnd]).map(|_| ()).unwrap_err();
+        assert!(e.contains("where a lane mask is read"), "{e}");
+    }
+
+    #[test]
+    fn lane_masks_into_vcc_hi_of_wave32_compute_code() {
+        let run = |code: &[u32], wave32: bool| {
+            let mut c = code.to_vec();
+            c.push(0xBF810000);
+            let ins = crate::decode::decode(&words(&c)).map_err(|e| e.what)?;
+            crate::translate::translate_compute_wave(&ins, RSRC2, [if wave32 { 32 } else { 64 }, 1, 1], wave32, false).map(|t| t.hlsl(0)).map_err(|e| e.0)
+        };
+        let read = [0xD5010002, 0x01AE0300];
+        let carry = [0x7D0A0081, 0xD5286B01, 0x01AA0080];
+        let sdwa = [0x7D104EF9, 0x0186EBF3];
+        for code in [&carry[..], &sdwa[..]] {
+            let w: Vec<u32> = code.iter().chain(&read).copied().collect();
+            let h = run(&w, true).unwrap();
+            assert!(h.contains("v2 = lm"), "{h}");
+            dxc(&h, "cs_6_6", "h111_vcc_hi_mask");
+            let e = run(&w, false).unwrap_err();
+            assert!(e.contains("into special register 107"), "{e}");
+        }
     }
 
     #[test]

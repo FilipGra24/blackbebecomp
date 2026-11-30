@@ -382,7 +382,7 @@ fn title_builds_become_pc_structures_that_trace_exactly() {
     let xf: [f32; 12] = [1., 0., 0., 0., 0., 1., 0., 2., 0., 0., 1., 0.5];
     let (vb0, ib0, vb1, ib1, xfa) = (title.put(&va0), title.put(&ia0), title.put(&va1), title.put(&ia1), title.put(&xf));
     let r32g32b32 = DXGI_FORMAT_R32G32B32_FLOAT.0 as u32;
-    let geoms_a = [triangles(0x1 | 0x80, 0, 57, r32g32b32, 12, 8, ib0, vb0, 12), triangles(0x1, xfa, 42, r32g32b32, 6, 4, ib1, vb1, 16)];
+    let geoms_a = [triangles(0x1 | 0x80, 0, 53, r32g32b32, 12, 8, ib0, vb0, 12), triangles(0x1, xfa, 42, r32g32b32, 6, 4, ib1, vb1, 16)];
     let vb_b_data = |z: f32| -> [f32; 18] { [0., 0., z, 1., 0., z, 1., 1., z, 0., 0., z, 1., 1., z, 0., 1., z] };
     let vbb = title.put(&vb_b_data(-1.0));
     let geoms_b = [triangles(0x1, 0, 0, r32g32b32, 0, 6, 0, vbb, 12)];
@@ -527,11 +527,23 @@ fn title_builds_become_pc_structures_that_trace_exactly() {
     println!("TLAS over the grown B: every odd instance hits grid triangle {} at T = 13", 2 * (25 * side + 75));
     println!("stats {:?}; resources waiting for gpu_done: {}", b.stats, b.retired_count());
     let free_before = b.pool_free_bytes();
+    let held = b.retired_count();
+    b.seal(100);
+    let mark = rig.next.get();
+    let marks = || vec![(rig.fence.clone(), mark)];
+    let reached = |m: &Vec<(ID3D12Fence, u64)>| m.iter().all(|(f, v)| unsafe { f.GetCompletedValue() } >= *v);
+    assert_eq!(b.release(115, 16, marks, reached), 0, "15 frames later: kept");
+    assert_eq!(b.release(116, 16, marks, reached), 0, "16 frames later: marked, the GPU not there yet");
+    assert_eq!(b.retired_count(), held);
+    rig.run(|_| ());
+    assert_eq!(b.release(117, 16, marks, reached), 1, "the fence reached the mark: released");
+    assert_eq!(b.retired_count(), 0);
+    assert!(b.pool_free_bytes() > free_before, "the released ranges return to the pool");
+    println!("staged release: {held} retired items held 16 frames, then released when the queue's fence reached {mark}");
     b.gpu_done();
     let free_after = b.pool_free_bytes();
-    println!("pool: {} of {} bytes in use after gpu_done (gpu_done gave back {} bytes)", b.stats.pool_bytes - free_after, b.stats.pool_bytes, free_after - free_before);
+    println!("pool: {} of {} bytes in use after the release (it gave back {} bytes)", b.stats.pool_bytes - free_after, b.stats.pool_bytes, free_after - free_before);
     assert_eq!(b.retired_count(), 0);
-    assert!(free_after > free_before, "the replaced structures' ranges return to the pool");
 }
 
 #[test]
@@ -600,4 +612,20 @@ fn large_blas_build_time_and_memory() {
         assert!((h.t - 10.0).abs() < 1e-5);
         b.gpu_done();
     }
+}
+
+#[test]
+fn null_and_pc_acceleration_structure_views_are_valid() {
+    let Some(rig) = rig() else { return };
+    unsafe {
+        let heap: ID3D12DescriptorHeap = rig.dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }).unwrap();
+        let inc = rig.dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+        let view = |loc: u64| D3D12_SHADER_RESOURCE_VIEW_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN, ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: loc } } };
+        rig.dev.CreateShaderResourceView(None, Some(&view(0)), cpu);
+        let buf = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, 65536, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+        rig.dev.CreateShaderResourceView(None, Some(&view(buf.GetGPUVirtualAddress())), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + inc });
+    }
+    rig.debug_messages();
+    println!("a null (Location 0) and a PC acceleration-structure view made with no debug-layer error");
 }

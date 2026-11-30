@@ -14,6 +14,7 @@ struct Rig {
 }
 
 fn rig() -> Option<Rig> {
+    unsafe { std::env::set_var("BLACKBEBE_INPLACE_SECTIONS", "1") };
     unsafe {
         let mut dev: Option<ID3D12Device> = None;
         if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).is_err() {

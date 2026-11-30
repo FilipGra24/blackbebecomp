@@ -11,7 +11,7 @@ pub enum Shape {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tlas {
-    Table { base: u32, offset: u32 },
+    Table { base: u32, offset: u32, load: usize },
     Root { sgpr: u32 },
 }
 
@@ -25,6 +25,7 @@ pub struct Region {
     pub tlas: Tlas,
     pub loops: usize,
     pub after: Vec<(usize, i32)>,
+    pub foreign: usize,
 }
 
 impl Region {
@@ -69,6 +70,9 @@ fn last_writer(code: &[Instr], before: usize, r: u32) -> Option<usize> {
             let d = i.bits(22, 16);
             let hi = d + i.name.contains("_B64") as u32;
             return (d..=hi).contains(&r) || r == 126 || r == 127;
+        }
+        if i.name == "S_SETPC_B64" && k >= 3 && code[k - 3].name == "S_GETPC_B64" && code[k - 2].name == "S_ADD_U32" && code[k - 1].name == "S_ADDC_U32" {
+            return false;
         }
         if i.format == Format::Vop3a && i.op < 256 && i.name.starts_with("V_CMPX") {
             let d = i.bits(7, 0);
@@ -159,7 +163,7 @@ fn tlas(code: &[Instr], head: usize) -> Result<Tlas, String> {
     let e = |m: String| format!("+{:#x}: the TLAS pair s{src}: {m}", code[k].at);
     let (lo, hi) = (origin(code, k, src, false).map_err(e)?, origin(code, k, src + 1, true).map_err(e)?);
     match (lo, hi) {
-        (Origin::Load { at: a, dword: 0 }, Origin::Load { at: b, dword: 1 }) if a == b => Ok(Tlas::Table { base: code[a].bits(5, 0) * 2, offset: code[a].bits(52, 32) }),
+        (Origin::Load { at: a, dword: 0 }, Origin::Load { at: b, dword: 1 }) if a == b => Ok(Tlas::Table { base: code[a].bits(5, 0) * 2, offset: code[a].bits(52, 32), load: a }),
         (Origin::User(a), Origin::User(b)) if b == a + 1 => Ok(Tlas::Root { sgpr: a }),
         (a, b) => Err(e(format!("dwords from {a:?} and {b:?}, not one descriptor's base address"))),
     }
@@ -251,13 +255,13 @@ fn region(code: &[Instr], raw: &[u8], back: &[(usize, usize)], lost: &[usize], l
         Shape::Hybrid => 3,
     };
     let foreign = (head..=last).filter(|&k| matches!(code[k].format, Format::Mubuf | Format::Mtbuf) || code[k].name.starts_with("S_BUFFER_LOAD") || (code[k].format == Format::Mimg && !code[k].name.starts_with("IMAGE_BVH"))).count();
-    if foreign > 0 {
-        return Err(format!("+{at:#x}: any-hit code inside the walk ({foreign} texture / buffer reads in its loop, {loops} loops): InlineAHS, not written"));
+    if foreign > 0 && !(shape == Shape::ShortStack && loops == 1) {
+        return Err(format!("+{at:#x}: any-hit code inside the walk ({foreign} texture / buffer reads in its loop, {loops} loops, {shape:?}): InlineAHS, not written"));
     }
     if loops != plain {
         return Err(format!("+{at:#x}: {loops} loops in the walk ({plain} in the probe's walk without a candidate loop): a `while (Proceed())` candidate loop or more, not written"));
     }
     let after = (exit..end).filter(|&k| code[k].format == Format::Global && code[k].name.starts_with("GLOBAL_LOAD")).map(|k| (k, ((code[k].bits(11, 0) << 20) as i32) >> 20)).collect();
-    Ok(Region { start: s.max(lo).min(head), head, exit, anchors, shape, tlas, loops, after })
+    Ok(Region { start: s.max(lo).min(head), head, exit, anchors, shape, tlas, loops, after, foreign })
 }
 

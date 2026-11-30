@@ -321,7 +321,7 @@ mod tests {
         let w = shader(&mid);
         let h = ps(&w).unwrap();
         compiles("join", &h);
-        let e = super::without(|| ps(&w)).unwrap_err();
+        let e = super::without(|| crate::translate::h113::without(|| ps(&w))).unwrap_err();
         assert!(e.contains("SCC of a lane mask"), "{e}");
     }
 
@@ -370,7 +370,7 @@ mod tests {
             let e = super::without(|| corpus_ps("026322")).unwrap().1.unwrap_err();
             assert!(e.contains("+0x1a28") && e.contains("s62 holds Unknown"), "{e}");
         }
-        let e = ps(&shader_from(&PRE_LANES, &mid(&[0x8A8C6A0C ]))).unwrap_err();
+        let e = crate::translate::h113::without(|| ps(&shader_from(&PRE_LANES, &mid(&[0x8A8C6A0C ])))).unwrap_err();
         assert!(e.contains("SCC of a lane mask"), "{e}");
     }
 
@@ -379,13 +379,13 @@ mod tests {
         let mut w = PRE_LANES.to_vec();
         w.extend(TEST);
         w.extend(END);
-        let e = ps(&w).unwrap_err();
+        let e = crate::translate::h113::without(|| ps(&w)).unwrap_err();
         assert!(e.contains("SCC of a lane mask"), "{e}");
         let w = shader_from(&PRE_LANES, &[0x7C2232F2 ]);
-        let e = ps(&w).unwrap_err();
+        let e = crate::translate::h113::without(|| ps(&w)).unwrap_err();
         assert!(e.contains("SCC of a lane mask"), "{e}");
         let w = shader(&[0xBF018009 , 0xBF840001 , 0x7C2232F2]);
-        let e = ps(&w).unwrap_err();
+        let e = crate::translate::h113::without(|| ps(&w)).unwrap_err();
         assert!(e.contains("SCC of a lane mask"), "{e}");
         let mid = [0xBF018009, 0xBF840006, 0xD4040022, 0x000232F2, 0x87A27E22, 0x8A8C220C, 0x85FE807E, 0xBF840000 | (1 + TEST.len() as u32 + 2), 0xBEFE0A6A ];
         let e = ps(&shader(&mid)).unwrap_err();

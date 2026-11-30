@@ -126,7 +126,9 @@ pub fn translate_mesh(code: &[Instr], user: &[(u8, u8)], info: &MeshInfo) -> Res
     let chain = || if super::h18::off() { h6() } else { super::h9::retry(h6(), h6) };
     let h40 = || super::h40::retry(chain(), chain);
     let h77 = || super::h77::retry(h40(), h40);
-    super::h83::retry(h77(), h77)
+    let h83 = || super::h83::retry(h77(), h77);
+    let h110 = || super::h110::retry(h83(), h83);
+    super::h83::h114_retry(h110(), h110)
 }
 
 fn mesh_tx(code: &[Instr], user: &[(u8, u8)], info: &MeshInfo) -> Result<Translation, Error> {
@@ -673,6 +675,7 @@ impl Translation {
             word_reads: Default::default(),
             runs: 0,
             wave_lanes: false,
+            early_depth: false,
         }
     }
 

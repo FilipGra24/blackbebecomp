@@ -1357,6 +1357,19 @@ impl Turns {
         let mut running = self.1.wait_while(self.0.lock().unwrap(), |n| *n >= max).unwrap();
         *running += 1;
     }
+    pub(crate) fn enter_unless(&self, max: usize, urgent: Option<&std::sync::atomic::AtomicBool>) -> bool {
+        let is = || urgent.is_some_and(|f| f.load(Relaxed));
+        let mut running = self.1.wait_while(self.0.lock().unwrap(), |n| *n >= max && !is()).unwrap();
+        if *running >= max {
+            return false;
+        }
+        *running += 1;
+        true
+    }
+    pub(crate) fn wake(&self) {
+        let _g = self.0.lock().unwrap();
+        self.1.notify_all();
+    }
     pub(crate) fn leave(&self) {
         *self.0.lock().unwrap() -= 1;
         self.1.notify_one();
@@ -1410,14 +1423,15 @@ fn on_pso_thread_for(pso: Option<usize>, make: impl FnOnce() + Send + 'static) {
     let spawned = std::thread::Builder::new().name("blackbebe pipeline".into()).spawn(move || {
         crate::dxc::WAIT_FULLY.with(|w| w.set(true));
         let urgent = flag.as_ref().is_some_and(|f| f.load(Relaxed));
+        let late = flag.clone();
         crate::dxc::URGENT.with(|u| *u.borrow_mut() = flag);
         let max = pso_threads();
-        if !urgent {
-            PC_TURNS.enter(max);
+        let held = !urgent && PC_TURNS.enter_unless(max, late.as_deref());
+        if held {
             HOLDS_PSO_TURN.with(|h| h.set(true));
         }
         make();
-        if !urgent {
+        if held {
             HOLDS_PSO_TURN.with(|h| h.set(false));
             PC_TURNS.leave();
         }
@@ -1441,26 +1455,32 @@ fn pc_ready(p: &Arc<Pipeline>, targets: &[u32], topology: u32, dsv_format: u32, 
         return Err("the PC refused the pipeline");
     }
     if PC_MAKING.lock().unwrap().get_or_insert_with(Default::default).insert(full.clone()) {
+        unsafe { crate::prewarm::used_pc(pso as *const Header, topology, dsv_format, targets) };
         let (p, targets) = (p.clone(), targets.to_vec());
         on_pso_thread_for(Some(pso), move || {
-            let made = {
-                let _t = crate::timing::timed(crate::timing::DRIVER);
-                p.pc(&targets, topology, dsv_format)
-            };
-            match made {
-                Some(_) => {
-                    PC_MADE_ASYNC.fetch_add(1, Relaxed);
-                }
-                None => {
-                    PC_REFUSED.lock().unwrap().get_or_insert_with(Default::default).insert(full.clone());
-                }
-            }
-            if let Some(s) = PC_MAKING.lock().unwrap().as_mut() {
-                s.remove(&full);
-            }
+            pc_make(&p, &targets, topology, dsv_format, full);
         });
     }
     Err(PC_BEING_MADE)
+}
+
+fn pc_make(p: &Arc<Pipeline>, targets: &[u32], topology: u32, dsv_format: u32, full: PcKey) -> bool {
+    let made = {
+        let _t = crate::timing::timed(crate::timing::DRIVER);
+        p.pc(targets, topology, dsv_format)
+    };
+    match made {
+        Some(_) => {
+            PC_MADE_ASYNC.fetch_add(1, Relaxed);
+        }
+        None => {
+            PC_REFUSED.lock().unwrap().get_or_insert_with(Default::default).insert(full.clone());
+        }
+    }
+    if let Some(s) = PC_MAKING.lock().unwrap().as_mut() {
+        s.remove(&full);
+    }
+    made.is_some()
 }
 
 const PC_BEING_MADE: &str = "its PC pipeline is being made on a helper thread (drawn from the frame it is there)";
@@ -1475,7 +1495,11 @@ pub static SCREEN_WAITS: AtomicU64 = AtomicU64::new(0);
 pub static SCREEN_WAITS_DRAWN: AtomicU64 = AtomicU64::new(0);
 pub static SCREEN_WAIT_MS: AtomicU64 = AtomicU64::new(0);
 
-fn wait_in_budget<T>(spent: &Mutex<(u64, u64)>, budget_ms: u64, mut ready: impl FnMut() -> Option<T>) -> Option<T> {
+fn wait_in_budget<T>(spent: &Mutex<(u64, u64)>, budget_ms: u64, ready: impl FnMut() -> Option<T>) -> Option<T> {
+    wait_capped(spent, budget_ms, u64::MAX, ready)
+}
+
+fn wait_capped<T>(spent: &Mutex<(u64, u64)>, budget_ms: u64, cap_ms: u64, mut ready: impl FnMut() -> Option<T>) -> Option<T> {
     if let Some(r) = ready() {
         return Some(r);
     }
@@ -1485,7 +1509,7 @@ fn wait_in_budget<T>(spent: &Mutex<(u64, u64)>, budget_ms: u64, mut ready: impl 
         if g.0 != frame {
             *g = (frame, 0);
         }
-        budget_ms.saturating_sub(g.1)
+        budget_ms.saturating_sub(g.1).min(cap_ms)
     };
     if left == 0 {
         return None;
@@ -1527,6 +1551,55 @@ fn screen_pass_wait<T>(mut look: impl FnMut() -> Option<T>) -> Option<T> {
     r
 }
 
+fn first_use_ms() -> (u64, u64) {
+    static B: OnceLock<(u64, u64)> = OnceLock::new();
+    *B.get_or_init(|| {
+        let get = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        (get("BLACKBEBE_FIRST_USE_MS", 0), get("BLACKBEBE_FIRST_USE_FRAME_MS", 10_000))
+    })
+}
+
+static FIRST_SPENT: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
+static FIRST_LEFT: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+pub static FIRST_WAITS: AtomicU64 = AtomicU64::new(0);
+pub static FIRST_WAITS_DRAWN: AtomicU64 = AtomicU64::new(0);
+pub static FIRST_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn first_use_wait<T>(pso: usize, mut look: impl FnMut() -> Option<T>) -> Option<T> {
+    let (cap, budget) = first_use_ms();
+    if cap == 0 || budget == 0 {
+        return None;
+    }
+    let left = *FIRST_LEFT.lock().unwrap().get_or_insert_with(HashMap::new).entry(pso).or_insert(cap);
+    if left == 0 {
+        return None;
+    }
+    if let Some(r) = look() {
+        return Some(r);
+    }
+    {
+        let frame = crate::present::PRESENTS.load(Relaxed);
+        let g = FIRST_SPENT.lock().unwrap();
+        if g.0 == frame && g.1 >= budget {
+            return None;
+        }
+    }
+    urgency(pso).store(true, Relaxed);
+    PC_TURNS.wake();
+    FIRST_WAITS.fetch_add(1, Relaxed);
+    let t = std::time::Instant::now();
+    let r = wait_capped(&FIRST_SPENT, budget, left, &mut look);
+    let ms = t.elapsed().as_millis() as u64;
+    if let Some(l) = FIRST_LEFT.lock().unwrap().as_mut().and_then(|m| m.get_mut(&pso)) {
+        *l = if r.is_some() { l.saturating_sub(ms) } else { 0 };
+    }
+    FIRST_WAIT_MS.fetch_add(ms, Relaxed);
+    if r.is_some() {
+        FIRST_WAITS_DRAWN.fetch_add(1, Relaxed);
+    }
+    r
+}
+
 struct BuildSpent(std::time::Instant, u64);
 
 impl Drop for BuildSpent {
@@ -1535,32 +1608,43 @@ impl Drop for BuildSpent {
     }
 }
 
+static PIPELINES: Mutex<Option<HashMap<usize, Result<Arc<Pipeline>, String>>>> = Mutex::new(None);
+static COMPUTE_PIPELINES: Mutex<Option<HashMap<usize, Result<Arc<ComputePipeline>, String>>>> = Mutex::new(None);
+
+fn build_and_keep(pso: usize) -> bool {
+    let r = {
+        let _t = crate::timing::timed(crate::timing::BUILD);
+        build(pso).map(Arc::new).map_err(pending_mark)
+    };
+    match &r {
+        Ok(_) => crate::warn(format_args!("pipeline {pso:#x} translated (above){}", stage_codes(pso))),
+        Err(e) => {
+            crate::warn(format_args!("a pipeline {pso:#x}{} is not drawn: {e}", stage_codes(pso)));
+            crate::census::dump_refused(pso, e);
+        }
+    }
+    let ok = r.is_ok();
+    PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, r);
+    if let Some(b) = BUILDING.lock().unwrap().as_mut() {
+        b.remove(&pso);
+    }
+    ok
+}
+
 fn pipeline(pso: usize) -> Result<Arc<Pipeline>, String> {
-    static CACHE: Mutex<Option<HashMap<usize, Result<Arc<Pipeline>, String>>>> = Mutex::new(None);
-    if let Some(r) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&pso) {
+    if let Some(r) = PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).get(&pso) {
         if !retry_now(r) {
             return r.clone();
         }
     }
     if async_pso() {
         if BUILDING.lock().unwrap().get_or_insert_with(Default::default).insert(pso) {
-            unsafe { crate::object::keep(pso as *mut Header) };
+            unsafe {
+                crate::object::keep(pso as *mut Header);
+                crate::prewarm::used(pso as *const Header);
+            }
             on_pso_thread_for(Some(pso), move || {
-                let r = {
-                    let _t = crate::timing::timed(crate::timing::BUILD);
-                    build(pso).map(Arc::new).map_err(pending_mark)
-                };
-                match &r {
-                    Ok(_) => crate::warn(format_args!("pipeline {pso:#x} translated (above){}", stage_codes(pso))),
-                    Err(e) => {
-                        crate::warn(format_args!("a pipeline {pso:#x}{} is not drawn: {e}", stage_codes(pso)));
-                        crate::census::dump_refused(pso, e);
-                    }
-                }
-                CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, r);
-                if let Some(b) = BUILDING.lock().unwrap().as_mut() {
-                    b.remove(&pso);
-                }
+                build_and_keep(pso);
                 unsafe { crate::object::unkeep(pso as *mut Header) };
             });
         }
@@ -1583,7 +1667,7 @@ fn pipeline(pso: usize) -> Result<Arc<Pipeline>, String> {
             crate::census::dump_refused(pso, e);
         }
     }
-    CACHE.lock().unwrap().as_mut().unwrap().insert(pso, r.clone());
+    PIPELINES.lock().unwrap().as_mut().unwrap().insert(pso, r.clone());
     r
 }
 
@@ -2548,6 +2632,22 @@ fn bind_uav_as_srv(pc: &Pc, number: u64, wanted: Option<u32>) -> Result<u32, Str
 const ROOT_BUFFER_MAX: u64 = 1 << 20;
 const ROOT_BUFFER_UNOWNED: u64 = 256 << 10;
 
+fn accel_struct_view(pc: &Pc, console: u64) -> Result<(u32, u32), String> {
+    let console = console & 0xFFFF_FFFF_FFFF;
+    let pc_va = crate::rt::pc_tlas(console).ok_or_else(|| format!("rt: TLAS {console:#x} not built on the PC{}", if crate::rt::pc_builds_on() { "" } else { " (BLACKBEBE_RT_PC is off)" }))?;
+    let (i, h) = pc.view();
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: pc_va } },
+    };
+    let device = crate::device::device().ok_or("no device")?;
+    unsafe { crate::device::state(device).pc.CreateShaderResourceView(None, Some(&desc), h) };
+    crate::rt::bound();
+    Ok((i, 0))
+}
+
 fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translation, list: &crate::list::State) -> Result<(u32, u32), String> {
     let at = |offset: u32, index: &translate::Index| -> Result<u32, String> {
         match index {
@@ -2557,6 +2657,9 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
     };
     let table_slot = |user: u8, offset: u32| table_slot(d, user, offset);
     if r.is_dynamic() {
+        if matches!(r, Resource::TableAccelStruct { .. }) {
+            return Err("rt: a TLAS descriptor picked at run time (the mirror has no PC acceleration-structure views): not written yet".into());
+        }
         return mirror::resolve_dynamic(pc, r);
     }
     match r {
@@ -2752,20 +2855,17 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
         Resource::RootAccelStruct { user } => {
             let lo = user_data.get(*user as usize).copied().unwrap_or(0) as u64;
             let hi = user_data.get(*user as usize + 1).copied().unwrap_or(0) as u64 & 0xFFFF;
-            let console = lo | hi << 32;
-            let pc_va = crate::rt::pc_tlas(console).ok_or_else(|| format!("rt: TLAS {console:#x} not built on the PC{}", if crate::rt::pc_builds_on() { "" } else { " (BLACKBEBE_RT_PC is off)" }))?;
-            let (i, h) = pc.view();
-            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_UNKNOWN,
-                ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: pc_va } },
-            };
-            let device = crate::device::device().ok_or("no device")?;
-            unsafe { crate::device::state(device).pc.CreateShaderResourceView(None, Some(&desc), h) };
-            Ok((i, 0))
+            accel_struct_view(pc, lo | hi << 32)
         }
-        Resource::TableAccelStruct { .. } => Err("a ray-tracing acceleration structure from a descriptor table is not written yet".into()),
+        Resource::TableAccelStruct { user, offset, index } => {
+            let slot = table_slot(*user, at(*offset, index)?)?;
+            let (kind, number) = unsafe { crate::descriptors::read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x} (table {user} + {offset})"))?;
+            if kind != crate::descriptors::KIND_SRV {
+                return Err(format!("rt: a TLAS descriptor of kind {kind}, not a shader resource view"));
+            }
+            let console = crate::descriptors::accel_struct_location(number).ok_or("rt: a TLAS descriptor that is not an acceleration-structure view")?;
+            accel_struct_view(pc, console)
+        }
         Resource::StaticSamplerCmp(s) => Ok((pc.static_sampler(*s, true), 0)),
         Resource::TableSampler { user, offset, index } | Resource::TableSamplerCmp { user, offset, index } => {
             let slot = table_slot(*user, at(*offset, index)?)?;
@@ -3273,9 +3373,15 @@ fn launch(list: *mut Header, launch: Launch) {
         }
         let p = match pipeline(pso) {
             Ok(p) => p,
-            Err(e) if screen && e == BEING_BUILT => screen_pass_wait(|| match pipeline(pso) {
+            Err(e) if screen && e == BEING_BUILT => first_use_wait(pso, || match pipeline(pso) {
                 Err(e) if e == BEING_BUILT => None,
                 r => Some(r),
+            })
+            .or_else(|| {
+                screen_pass_wait(|| match pipeline(pso) {
+                    Err(e) if e == BEING_BUILT => None,
+                    r => Some(r),
+                })
             })
             .and_then(|r| r.ok())
             .ok_or("the pipeline is not translated")?,
@@ -3304,9 +3410,15 @@ fn launch(list: *mut Header, launch: Launch) {
         }
         let dsv_format = if p.depth.is_some() { depth.as_ref().map(|x| x.2).unwrap_or(0) } else { 0 };
         let pc_pso = match pc_ready(&p, &targets, d.topology, dsv_format, pso) {
-            Err(e) if screen && e == PC_BEING_MADE => screen_pass_wait(|| match pc_ready(&p, &targets, d.topology, dsv_format, pso) {
+            Err(e) if screen && e == PC_BEING_MADE => first_use_wait(pso, || match pc_ready(&p, &targets, d.topology, dsv_format, pso) {
                 Err(e) if e == PC_BEING_MADE => None,
                 r => Some(r),
+            })
+            .or_else(|| {
+                screen_pass_wait(|| match pc_ready(&p, &targets, d.topology, dsv_format, pso) {
+                    Err(e) if e == PC_BEING_MADE => None,
+                    r => Some(r),
+                })
             })
             .unwrap_or(Err(e))?,
             r => r?,
@@ -4212,21 +4324,30 @@ impl ComputePipeline {
         match p.making.compare_exchange(0, 1, SeqCst, SeqCst) {
             Ok(_) => {
                 let p = p.clone();
-                on_pso_thread(move || match p.create() {
-                    Ok(pso) => {
-                        *p.pso.lock().unwrap() = Some(pso);
-                        PC_MADE_ASYNC.fetch_add(1, Relaxed);
-                        p.making.store(0, SeqCst);
-                    }
-                    Err(e) => {
-                        crate::warn(format_args!("a compute pipeline is not run: {e}"));
-                        p.making.store(2, SeqCst);
-                    }
+                on_pso_thread(move || {
+                    p.make();
                 });
                 Err("its PC pipeline is being made on a helper thread (run from the frame it is there)".into())
             }
             Err(2) => Err("the PC refused the compute pipeline".into()),
             Err(_) => Err("its PC pipeline is being made on a helper thread (run from the frame it is there)".into()),
+        }
+    }
+
+    fn make(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        match self.create() {
+            Ok(pso) => {
+                *self.pso.lock().unwrap() = Some(pso);
+                PC_MADE_ASYNC.fetch_add(1, Relaxed);
+                self.making.store(0, SeqCst);
+                true
+            }
+            Err(e) => {
+                crate::warn(format_args!("a compute pipeline is not run: {e}"));
+                self.making.store(2, SeqCst);
+                false
+            }
         }
     }
 }
@@ -4262,30 +4383,88 @@ pub fn make_compute_root(dev: &ID3D12Device) -> Option<ID3D12RootSignature> {
     }
 }
 
+fn build_compute_and_keep(pso: usize) -> bool {
+    let r = {
+        let _t = crate::timing::timed(crate::timing::BUILD);
+        build_compute(pso).map(Arc::new).map_err(pending_mark)
+    };
+    let h = cs_code(pso).map(|c| code_hash(&c)).unwrap_or(0);
+    match &r {
+        Ok(_) => crate::warn(format_args!("translated a compute pipeline {pso:#x} (code {h:016x})")),
+        Err(e) => crate::warn(format_args!("a compute pipeline {pso:#x} (code {h:016x}) is not run: {e}")),
+    }
+    let ok = r.is_ok();
+    COMPUTE_PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, r);
+    if let Some(b) = BUILDING.lock().unwrap().as_mut() {
+        b.remove(&pso);
+    }
+    ok
+}
+
+pub(crate) fn prewarm_build(pso: usize, compute: bool, pcs: &[crate::prewarm::PcUse]) -> (Option<bool>, u32) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !async_pso() {
+        return (None, 0);
+    }
+    PC_TURNS.enter(pso_threads());
+    HOLDS_PSO_TURN.with(|h| h.set(true));
+    let have = || if compute { COMPUTE_PIPELINES.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&pso)) } else { PIPELINES.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&pso)) };
+    let did = if have() || !BUILDING.lock().unwrap().get_or_insert_with(Default::default).insert(pso) {
+        None
+    } else if have() {
+        if let Some(b) = BUILDING.lock().unwrap().as_mut() {
+            b.remove(&pso);
+        }
+        None
+    } else {
+        Some(if compute { build_compute_and_keep(pso) } else { build_and_keep(pso) })
+    };
+    let mut made = 0;
+    if compute {
+        let p = COMPUTE_PIPELINES.lock().unwrap().as_ref().and_then(|m| m.get(&pso).and_then(|r| r.as_ref().ok().cloned()));
+        if let Some(p) = p {
+            if p.pso.lock().unwrap().is_none() && p.making.compare_exchange(0, 1, SeqCst, SeqCst).is_ok() && p.make() {
+                made += 1;
+            }
+        }
+    } else {
+        let p = PIPELINES.lock().unwrap().as_ref().and_then(|m| m.get(&pso).and_then(|r| r.as_ref().ok().cloned()));
+        if let Some(p) = p {
+            for (topology, dsv_format, targets) in pcs {
+                let key = (targets.clone(), (if *topology == RECT_LIST { 1000 } else { topology_type(*topology).0 as u32 }) | dsv_format << 16);
+                if p.by_targets.lock().unwrap().contains_key(&key) {
+                    continue;
+                }
+                let full: PcKey = (Arc::as_ptr(&p) as usize, key.0, key.1);
+                if PC_REFUSED.lock().unwrap().as_ref().is_some_and(|s| s.contains(&full)) {
+                    continue;
+                }
+                if PC_MAKING.lock().unwrap().get_or_insert_with(Default::default).insert(full.clone()) && pc_make(&p, targets, *topology, *dsv_format, full) {
+                    made += 1;
+                }
+            }
+        }
+    }
+    HOLDS_PSO_TURN.with(|h| h.set(false));
+    PC_TURNS.leave();
+    built();
+    (did, made)
+}
+
 fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
-    static CACHE: Mutex<Option<HashMap<usize, Result<Arc<ComputePipeline>, String>>>> = Mutex::new(None);
-    if let Some(r) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&pso) {
+    if let Some(r) = COMPUTE_PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).get(&pso) {
         if !retry_now(r) {
             return r.clone();
         }
     }
     if async_pso() {
         if BUILDING.lock().unwrap().get_or_insert_with(Default::default).insert(pso) {
-            unsafe { crate::object::keep(pso as *mut Header) };
+            unsafe {
+                crate::object::keep(pso as *mut Header);
+                crate::prewarm::used(pso as *const Header);
+            }
             on_pso_thread_for(Some(pso), move || {
-                let r = {
-                    let _t = crate::timing::timed(crate::timing::BUILD);
-                    build_compute(pso).map(Arc::new).map_err(pending_mark)
-                };
-                let h = cs_code(pso).map(|c| code_hash(&c)).unwrap_or(0);
-                match &r {
-                    Ok(_) => crate::warn(format_args!("translated a compute pipeline {pso:#x} (code {h:016x})")),
-                    Err(e) => crate::warn(format_args!("a compute pipeline {pso:#x} (code {h:016x}) is not run: {e}")),
-                }
-                CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, r);
-                if let Some(b) = BUILDING.lock().unwrap().as_mut() {
-                    b.remove(&pso);
-                }
+                build_compute_and_keep(pso);
                 unsafe { crate::object::unkeep(pso as *mut Header) };
             });
         }
@@ -4306,7 +4485,7 @@ fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
         Ok(_) => crate::warn(format_args!("translated a compute pipeline {pso:#x} (code {h:016x})")),
         Err(e) => crate::warn(format_args!("a compute pipeline {pso:#x} (code {h:016x}) is not run: {e}")),
     }
-    CACHE.lock().unwrap().as_mut().unwrap().insert(pso, r.clone());
+    COMPUTE_PIPELINES.lock().unwrap().as_mut().unwrap().insert(pso, r.clone());
     r
 }
 
@@ -4453,7 +4632,14 @@ fn dispatch_as(list: *mut Header, how: DispatchHow) {
         if pso == 0 || d.compute_root_signature == 0 {
             return Err("no pipeline or compute root signature set".into());
         }
-        let p = compute_pipeline(pso)?;
+        let p = match compute_pipeline(pso) {
+            Err(e) if e == BEING_BUILT => first_use_wait(pso, || match compute_pipeline(pso) {
+                Err(e) if e == BEING_BUILT => None,
+                r => Some(r),
+            })
+            .unwrap_or(Err(e))?,
+            r => r?,
+        };
         let mut wide = WideShape { groups: [0; 3], constants: [0, 0] };
         if let DispatchHow::Direct(x, y, z) = how {
             match wide_shape(x, y, z) {
@@ -4505,7 +4691,14 @@ fn dispatch_as(list: *mut Header, how: DispatchHow) {
         let mut seen = std::collections::HashSet::new();
         uavs.retain(|r| seen.insert(windows::core::Interface::as_raw(r) as usize));
         let root = compute_root().ok_or("no compute root signature")?;
-        let pc_pso = ComputePipeline::ready(&p)?;
+        let pc_pso = match ComputePipeline::ready(&p) {
+            Err(e) if e.contains("being made on a helper thread") => first_use_wait(pso, || match ComputePipeline::ready(&p) {
+                Err(e) if e.contains("being made on a helper thread") => None,
+                r => Some(r),
+            })
+            .unwrap_or(Err(e))?,
+            r => r?,
+        };
         let plan = match &how {
             DispatchHow::Direct(..) => None,
             DispatchHow::Indirect(call) => {
@@ -6559,5 +6752,54 @@ mod h103_budget {
                 std::thread::yield_now();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod first_use_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn an_urgent_build_skips_the_queue() {
+        let t = Arc::new(Turns::new());
+        assert!(t.enter_unless(1, None));
+        let flag = Arc::new(AtomicBool::new(false));
+        let (t2, f2) = (t.clone(), flag.clone());
+        let h = std::thread::spawn(move || t2.enter_unless(1, Some(&f2)));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!h.is_finished(), "waits while the one turn is held");
+        flag.store(true, Relaxed);
+        t.wake();
+        assert!(!h.join().unwrap(), "started without a turn");
+        t.leave();
+        assert!(t.enter_unless(1, None), "the turn is free again");
+        t.leave();
+    }
+
+    #[test]
+    fn the_first_use_waits_once_within_its_allowance() {
+        if first_use_ms().0 == 0 {
+            return;
+        }
+        let ready = Arc::new(AtomicBool::new(false));
+        let r2 = ready.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            r2.store(true, Relaxed);
+            built();
+        });
+        let t = std::time::Instant::now();
+        assert_eq!(first_use_wait(0x1000, || ready.load(Relaxed).then_some(7)), Some(7));
+        assert!(t.elapsed() < std::time::Duration::from_millis(1500), "{:?}", t.elapsed());
+
+        let (cap, _) = first_use_ms();
+        let t = std::time::Instant::now();
+        assert_eq!(first_use_wait(0x2000, || None::<u32>), None);
+        let waited = t.elapsed();
+        assert!(waited >= std::time::Duration::from_millis(cap.saturating_sub(50)) && waited < std::time::Duration::from_millis(cap + 1500), "{waited:?}");
+        let t = std::time::Instant::now();
+        assert_eq!(first_use_wait(0x2000, || None::<u32>), None);
+        assert!(t.elapsed() < std::time::Duration::from_millis(50), "a second use does not wait");
     }
 }

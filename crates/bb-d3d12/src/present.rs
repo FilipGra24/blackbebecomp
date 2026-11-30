@@ -228,6 +228,7 @@ fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, 
     crate::placement::presented(n);
     crate::framenotes::presented(n, Some(queue), source.as_ref());
     crate::pix::presented(n, crate::framenotes::scene_start());
+    crate::rt::presented(n);
     title_fps();
     if n <= 3 || n % 300 == 0 {
         crate::trace(format_args!("PresentX: frame {n} shown"));
@@ -331,12 +332,19 @@ fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, 
             crate::query::NONZERO.swap(0, Relaxed)
         ));
         crate::report(format_args!("pipeline builds left for a later frame so far (frame build budget): {}; PC pipelines made on helper threads so far: {}", crate::draw::BUILDS_DEFERRED.load(Relaxed), crate::draw::PC_MADE_ASYNC.load(Relaxed)));
+        crate::report(format_args!("{}; title pipeline state objects made {}, destroyed {}", crate::prewarm::status().unwrap_or_else(|| "pipelines built ahead: none queued".into()), crate::pso::made(), crate::pso::DESTROYED.load(Relaxed)));
         crate::report(format_args!(
             "full-screen passes waited for (BLACKBEBE_SCREEN_PASS_MS budget a frame) so far: {}, drawn after the wait {}, {} ms waited in all; urgent compiles that took a turn ahead of the queue: {}",
             crate::draw::SCREEN_WAITS.load(Relaxed),
             crate::draw::SCREEN_WAITS_DRAWN.load(Relaxed),
             crate::draw::SCREEN_WAIT_MS.load(Relaxed),
             crate::dxc::URGENT_TURNS.load(Relaxed)
+        ));
+        crate::report(format_args!(
+            "first-use waits (BLACKBEBE_FIRST_USE_MS a pipeline, BLACKBEBE_FIRST_USE_FRAME_MS a frame) so far: {}, there in time {}, {} ms waited in all",
+            crate::draw::FIRST_WAITS.load(Relaxed),
+            crate::draw::FIRST_WAITS_DRAWN.load(Relaxed),
+            crate::draw::FIRST_WAIT_MS.load(Relaxed)
         ));
         let skips = crate::draw::take_skips();
         let total: u64 = skips.iter().map(|(_, n)| n).sum();

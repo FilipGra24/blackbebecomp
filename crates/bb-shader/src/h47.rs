@@ -362,7 +362,8 @@ mod tests {
         compiles("numbers_cselect", &h);
         let e = super::without(|| run(&c, [48, 1, 1], true)).unwrap_err();
         assert!(e.contains("S_CSELECT_B32: lane mask operand Literal(953267991) is not written yet"), "{e}");
-        assert!(run(&w, [64, 1, 1], false).is_err());
+        assert!(crate::translate::h45::without_vcc64(|| run(&w, [64, 1, 1], false)).is_err());
+        run(&w, [64, 1, 1], false).unwrap();
     }
 
     #[test]
@@ -597,7 +598,7 @@ mod tests {
         compiles("xor_vcc_numbers", &h);
         let e = super::without(|| run(&w, [48, 1, 1], true)).unwrap_err();
         assert!(e.contains("S_XOR_B32") && e.contains("where a lane mask is read"), "{e}");
-        assert!(run(&w, [64, 1, 1], false).is_err());
+        assert!(crate::translate::h45::without_vcc64(|| run(&w, [64, 1, 1], false)).is_err());
     }
 
     #[test]
@@ -680,7 +681,7 @@ mod tests {
         let hd = run(&d, [64, 1, 1], true).unwrap();
         assert!(!hd.contains("bb_dyn0 = "), "{hd}");
         compiles("vcc_hi_desc_draw", &hd);
-        assert!(run(&w, [64, 1, 1], false).is_err());
+        assert!(crate::translate::h45::without_vcc64(|| run(&w, [64, 1, 1], false)).is_err());
     }
 
     #[test]

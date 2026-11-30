@@ -219,7 +219,7 @@ mod tests {
         assert!(brev.contains("2147483648u"), "{brev}");
         compiles(&brev, "brev");
         assert!(hlsl(&[0xBEFE_0BD0]).unwrap_err().contains("special register 126"));
-        let off = without(|| hlsl(&[0xBEEB_0B81])).unwrap_err();
+        let off = without(|| crate::translate::h45::without_vcc64(|| hlsl(&[0xBEEB_0B81]))).unwrap_err();
         assert!(off.contains("special register 107"), "{off}");
     }
 

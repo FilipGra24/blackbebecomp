@@ -135,6 +135,47 @@ impl Ranges {
     }
 }
 
+pub struct Stages<M, P> {
+    stages: std::collections::VecDeque<(u64, Option<M>, P)>,
+}
+
+impl<M, P> Default for Stages<M, P> {
+    fn default() -> Self {
+        Stages { stages: Default::default() }
+    }
+}
+
+impl<M, P> Stages<M, P> {
+    pub fn seal(&mut self, frame: u64, payload: P) {
+        self.stages.push_back((frame, None, payload));
+    }
+
+    pub fn release(&mut self, frame: u64, after: u64, mut marks: impl FnMut() -> M, reached: impl Fn(&M) -> bool) -> Vec<P>
+    where
+        M: Clone,
+    {
+        let mut now: Option<M> = None;
+        for st in self.stages.iter_mut() {
+            if st.1.is_none() && frame >= st.0.saturating_add(after) {
+                st.1 = Some(now.get_or_insert_with(&mut marks).clone());
+            }
+        }
+        let mut out = Vec::new();
+        while self.stages.front().is_some_and(|st| st.1.as_ref().is_some_and(&reached)) {
+            out.push(self.stages.pop_front().unwrap().2);
+        }
+        out
+    }
+
+    pub fn take_all(&mut self) -> Vec<P> {
+        self.stages.drain(..).map(|s| s.2).collect()
+    }
+
+    pub fn held(&self) -> impl Iterator<Item = &P> {
+        self.stages.iter().map(|s| &s.2)
+    }
+}
+
 struct Pool {
     buf: ID3D12Resource,
     va: u64,
@@ -153,6 +194,15 @@ pub fn vertex_bytes(format: u32) -> Option<u64> {
         16 | 10 | 13 | 11 => 8,
         34 | 37 | 35 | 24 | 28 | 31 => 4,
         49 | 51 => 2,
+        _ => return None,
+    })
+}
+
+pub fn pc_index_format(title: u32) -> Option<(u32, u64)> {
+    Some(match title {
+        0 => (0, 0),
+        57 | 53 => (57, 2),
+        42 | 39 => (42, 4),
         _ => return None,
     })
 }
@@ -225,6 +275,7 @@ pub struct Builder {
     scratch: Option<(ID3D12Resource, u64)>,
     retired: Vec<ID3D12Resource>,
     retired_ranges: Vec<(usize, u64, u64)>,
+    sealed: Stages<Vec<(ID3D12Fence, u64)>, (Vec<ID3D12Resource>, Vec<(usize, u64, u64)>)>,
     pools: Vec<Pool>,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -299,7 +350,7 @@ impl Builder {
             drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
             (root, pso.map_err(|e| format!("CreateComputePipelineState: {e}"))?)
         };
-        Ok(Builder { device, table: BTreeMap::new(), scratch: None, retired: Vec::new(), retired_ranges: Vec::new(), pools: Vec::new(), root, pso, lookup: None, lookup_dirty: true, standin: None, stats: Stats::default() })
+        Ok(Builder { device, table: BTreeMap::new(), scratch: None, retired: Vec::new(), retired_ranges: Vec::new(), sealed: Stages::default(), pools: Vec::new(), root, pso, lookup: None, lookup_dirty: true, standin: None, stats: Stats::default() })
     }
 
     pub fn lookup(&self, console_va: u64) -> Option<&PcAs> {
@@ -319,13 +370,34 @@ impl Builder {
 
     pub fn gpu_done(&mut self) {
         self.retired.clear();
-        for (p, off, len) in std::mem::take(&mut self.retired_ranges) {
+        let mut ranges = std::mem::take(&mut self.retired_ranges);
+        for (_, r) in self.sealed.take_all() {
+            ranges.extend(r);
+        }
+        for (p, off, len) in ranges {
             self.pools[p].ranges.free(off, len);
         }
     }
 
+    pub fn seal(&mut self, frame: u64) {
+        if !self.retired.is_empty() || !self.retired_ranges.is_empty() {
+            self.sealed.seal(frame, (std::mem::take(&mut self.retired), std::mem::take(&mut self.retired_ranges)));
+        }
+    }
+
+    pub fn release(&mut self, frame: u64, after: u64, marks: impl FnMut() -> Vec<(ID3D12Fence, u64)>, reached: impl Fn(&Vec<(ID3D12Fence, u64)>) -> bool) -> usize {
+        let done = self.sealed.release(frame, after, marks, reached);
+        let n = done.len();
+        for (_, ranges) in done {
+            for (p, off, len) in ranges {
+                self.pools[p].ranges.free(off, len);
+            }
+        }
+        n
+    }
+
     pub fn retired_count(&self) -> usize {
-        self.retired.len() + self.retired_ranges.len()
+        self.retired.len() + self.retired_ranges.len() + self.sealed.held().map(|(r, g)| r.len() + g.len()).sum::<usize>()
     }
 
     pub fn pool_free_bytes(&self) -> u64 {
@@ -535,12 +607,10 @@ impl Builder {
                             if w[1] != 0 {
                                 w[1] = mem.pc(w[1], 48).ok_or_else(|| format!("geometry {k}: transform {:#x} is not title memory", w[1]))?;
                             }
-                            let isize = match ifmt {
-                                0 => 0,
-                                57 => 2,
-                                42 => 4,
-                                f => return Err(format!("geometry {k}: index format {f}")),
-                            };
+                            let (pc_ifmt, isize) = pc_index_format(ifmt).ok_or_else(|| format!("geometry {k}: index format {ifmt}"))?;
+                            if pc_ifmt != ifmt {
+                                w[2] = (w[2] & !0xFFFF_FFFF) | pc_ifmt as u64;
+                            }
                             if isize != 0 {
                                 w[4] = mem.pc(w[4], ic * isize).ok_or_else(|| format!("geometry {k}: index buffer {:#x} ({ic} x {isize}) is not title memory", w[4]))?;
                             } else if ic != 0 || w[4] != 0 {
@@ -881,6 +951,44 @@ mod tests {
         assert_eq!(pc_build_flags(0xFFFF_FFFF), 0x3F);
         assert_eq!(pc_build_flags(0x40 | 0x80 | 0x20), 0x20, "PC OMM bits 0x40/0x80 are not the title's");
         assert_eq!(pc_build_flags(0), 0);
+    }
+
+    #[test]
+    fn retired_storage_waits_for_frames_then_for_the_gpu_marks() {
+        let mut s: Stages<u64, &str> = Stages::default();
+        let gpu = std::cell::Cell::new(0u64);
+        let taken = std::cell::Cell::new(0u32);
+        let mut signalled = 10u64;
+        s.seal(100, "a");
+        s.seal(101, "b");
+        assert!(s.release(110, 16, || { taken.set(taken.get() + 1); signalled }, |m| gpu.get() >= *m).is_empty());
+        assert_eq!(taken.get(), 0);
+        assert!(s.release(116, 16, || { taken.set(taken.get() + 1); signalled }, |m| gpu.get() >= *m).is_empty());
+        assert_eq!(taken.get(), 1);
+        signalled = 20;
+        gpu.set(15);
+        assert_eq!(s.release(117, 16, || { taken.set(taken.get() + 1); signalled }, |m| gpu.get() >= *m), vec!["a"]);
+        gpu.set(20);
+        assert_eq!(s.release(118, 16, || signalled, |m| gpu.get() >= *m), vec!["b"]);
+        assert_eq!(s.held().count(), 0);
+        let mut s: Stages<u64, &str> = Stages::default();
+        s.seal(0, "d");
+        assert!(s.release(16, 16, || 50, |m| gpu.get() >= *m).is_empty());
+        s.seal(1, "c");
+        assert!(s.release(17, 16, || 5, |m| gpu.get() >= *m).is_empty(), "the older stage holds the newer");
+        gpu.set(50);
+        assert_eq!(s.release(18, 16, || 99, |m| gpu.get() >= *m), vec!["d", "c"]);
+        assert_eq!(s.take_all(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn typeless_index_formats_are_read_as_unsigned() {
+        assert_eq!(pc_index_format(53), Some((57, 2)), "R16_TYPELESS, as the title passes it (run 149)");
+        assert_eq!(pc_index_format(57), Some((57, 2)));
+        assert_eq!(pc_index_format(39), Some((42, 4)));
+        assert_eq!(pc_index_format(42), Some((42, 4)));
+        assert_eq!(pc_index_format(0), Some((0, 0)));
+        assert_eq!(pc_index_format(56), None, "R16_UNORM is no index format");
     }
 
     #[test]

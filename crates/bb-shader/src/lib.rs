@@ -95,8 +95,12 @@ mod tests {
         let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         files.sort();
         let mut by_id: BTreeMap<String, (bool, Vec<(String, Vec<u8>)>)> = BTreeMap::new();
+        let only_ids: Option<std::collections::BTreeSet<String>> = std::env::var("BLACKBEBE_CORPUS_ONLY").ok().and_then(|f| std::fs::read_to_string(f).ok()).map(|l| l.lines().map(|x| x.trim().to_string()).collect());
         for f in &files {
             let Some((id, kind)) = f.trim_end_matches(".bin").split_once('_') else { continue };
+            if only_ids.as_ref().is_some_and(|o| !o.contains(id)) {
+                continue;
+            }
             let bytes = std::fs::read(std::path::Path::new(&dir).join(f)).unwrap();
             let e = by_id.entry(id.to_string()).or_insert((false, Vec::new()));
             match kind {

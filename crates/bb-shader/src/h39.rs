@@ -91,7 +91,7 @@ impl Tx {
     }
 
     pub(super) fn h39_vcc_copy(&mut self, d: u32, src: Operand) -> bool {
-        if !(self.h39_wave32() || self.h45_vcc(106)) || d >= 106 {
+        if !(self.h39_wave32() || self.h45_vcc(106) || self.h45_vcc64(106)) || d >= 106 {
             return false;
         }
         let n = match src {
