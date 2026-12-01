@@ -8,7 +8,7 @@ rem   Build-Shaders.cmd <title exe> <options>   the SAME options you give "play"
 rem                                             pipelines are made for the settings a session will have
 rem   Without options: --res 1080to1440, the settings the README's numbers are measured with.
 rem
-rem   More options of the program's own (victory warm --help):
+rem   More options of the program's own (blackbebe warm --help):
 rem     --used        only the pipelines earlier sessions drew with (a few minutes)
 rem     --jobs N      processes at once (default: every logical core)
 rem     --verify      makes nothing: asks for what was made once more and counts what came from where
@@ -18,7 +18,7 @@ rem of about 83,500 pipelines; about 12 minutes when most are already in the pip
 rem about 3 minutes. It can be stopped with Ctrl+C and started again: what is made stays made.
 rem
 rem Three things that matter:
-rem  1. Run it with the SAME victory.exe, in the SAME folder, that you play with. The graphics driver keeps
+rem  1. Run it with the SAME blackbebe.exe, in the SAME folder, that you play with. The graphics driver keeps
 rem     its own shader cache by the program's path: the same pipelines took 11 seconds to load from the
 rem     path they were made from and about 1,100 seconds from another.
 rem  2. Run it from a normal window, not as administrator (the driver then keeps its cache elsewhere).
@@ -26,12 +26,12 @@ rem  3. It uses every core and up to 0.7 GB of memory a process. Close the game 
 rem     process while less than about 8 GB of memory is free and stops below 3 GB (--min-free-mb).
 setlocal EnableExtensions DisableDelayedExpansion
 
-set "runner=%VICTORY_EXE%"
-if not defined runner set "runner=%~dp0target\release\victory.exe"
-if not exist "%runner%" set "runner=%~dp0victory.exe"
+set "runner=%BLACKBEBE_EXE%"
+if not defined runner set "runner=%~dp0target\release\blackbebe.exe"
+if not exist "%runner%" set "runner=%~dp0blackbebe.exe"
 if not exist "%runner%" (
-  echo No victory.exe found. Build it first: cargo build --release --locked -p victory 1>&2
-  echo ^(or set VICTORY_EXE to the one you play with^) 1>&2
+  echo No blackbebe.exe found. Build it first: cargo build --release --locked -p blackbebe 1>&2
+  echo ^(or set BLACKBEBE_EXE to the one you play with^) 1>&2
   exit /b 2
 )
 

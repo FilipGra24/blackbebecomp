@@ -1,5 +1,5 @@
 @echo off
-rem One-click start of the title on VIctory-NVIDIA (DLSS + frame generation). ASCII only.
+rem One-click start of the title on Blackbebe-NVIDIA (DLSS + frame generation). ASCII only.
 rem   PLAY_FRAMEGEN.cmd          menu
 rem   PLAY_FRAMEGEN.cmd 1..6     start that mode directly
 rem   PLAY_FRAMEGEN.cmd check    only show paths and what is ready
@@ -21,7 +21,7 @@ set "PICK=%~1"
 if not "%PICK%"=="" goto :run
 
 echo ================================================
-echo   The title - VIctory-NVIDIA, DLSS + frame generation
+echo   The title - Blackbebe-NVIDIA, DLSS + frame generation
 echo   (RTX 50: frame generation 4x automatically)
 echo ================================================
 echo   1. Series X 1440p + DLSS Quality + frame gen   (recommended)
