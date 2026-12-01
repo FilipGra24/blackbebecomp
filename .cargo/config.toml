@@ -1,2 +1,2 @@
-[env]
-CMAKE_POLICY_VERSION_MINIMUM = "3.5"
+[alias]
+xtask = "run --quiet --package xtask --"
