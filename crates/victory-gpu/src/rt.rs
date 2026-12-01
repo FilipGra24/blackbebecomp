@@ -245,9 +245,13 @@ struct Top {
 }
 
 struct Pool {
-    buf: ID3D12Resource,
+    /// (None: given back to the card; its place in the list is taken by the
+    /// next pool made.)
+    buf: Option<ID3D12Resource>,
     va: u64,
     ranges: Ranges,
+    /// The last count at which something was in it.
+    busy: u64,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -262,6 +266,11 @@ pub struct Stats {
     /// those of them made again because one was named after all.
     pub given_up: u64,
     pub made_again: u64,
+    /// Pools with nothing in them for [`POOL_IDLE`] counts, given back to the card.
+    pub pools_released: u64,
+    /// The leaves pass's output and the builds' scratch memory, as large as
+    /// the largest call needed.
+    pub work_bytes: u64,
 }
 
 /// What one [`Native::record`] did.
@@ -293,6 +302,8 @@ const LOOK_READ: u64 = 8;
 const AGAIN: u64 = 32;
 const POOLED_MAX: u64 = 4 << 20;
 const POOL_CHUNK: u64 = 32 << 20;
+/// Counts a pool stays although nothing is in it.
+const POOL_IDLE: u64 = 120;
 
 /// The PC structures for the title's. One for the device; behind the
 /// caller's lock.
@@ -429,6 +440,25 @@ impl Native {
             }
         }
         self.retired_ranges = kept;
+        // A pool with nothing in it (and nothing of it waiting above) for a
+        // while goes back to the card; lists already recorded may still name
+        // addresses in it, so it is kept as long as anything retired is.
+        let now = self.now;
+        for k in 0..self.pools.len() {
+            let p = &mut self.pools[k];
+            if p.buf.is_none() {
+                continue;
+            }
+            if p.ranges.free_bytes() < POOL_CHUNK {
+                p.busy = now;
+            } else if now > p.busy + POOL_IDLE
+                && let Some(buf) = p.buf.take()
+            {
+                self.retired.push((now, buf));
+                self.stats.pool_bytes -= POOL_CHUNK;
+                self.stats.pools_released += 1;
+            }
+        }
     }
 
     fn retire(&mut self, r: ID3D12Resource) {
@@ -521,9 +551,12 @@ impl Native {
             let va = unsafe { r.GetGPUVirtualAddress() };
             return Ok((r, va, None));
         }
+        let now = self.now;
         for (k, p) in self.pools.iter_mut().enumerate() {
+            let Some(buf) = &p.buf else { continue };
             if let Some(off) = p.ranges.alloc(size) {
-                return Ok((p.buf.clone(), p.va + off, Some((k, off))));
+                p.busy = now;
+                return Ok((buf.clone(), p.va + off, Some((k, off))));
             }
         }
         let buf = committed(&self.device, D3D12_HEAP_TYPE_DEFAULT, POOL_CHUNK, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
@@ -531,9 +564,20 @@ impl Native {
         let va = unsafe { buf.GetGPUVirtualAddress() };
         let mut ranges = Ranges::new(POOL_CHUNK);
         let off = ranges.alloc(size).ok_or("a pooled structure larger than a pool")?;
-        self.pools.push(Pool { buf: buf.clone(), va, ranges });
+        let pool = Pool { buf: Some(buf.clone()), va, ranges, busy: now };
         self.stats.pool_bytes += POOL_CHUNK;
-        Ok((buf, va + off, Some((self.pools.len() - 1, off))))
+        // (The place of a pool given back, if there is one: nothing names it any more.)
+        let k = match self.pools.iter().position(|p| p.buf.is_none()) {
+            Some(k) => {
+                self.pools[k] = pool;
+                k
+            }
+            None => {
+                self.pools.push(pool);
+                self.pools.len() - 1
+            }
+        };
+        Ok((buf, va + off, Some((k, off))))
     }
 
     fn drop_bottom(&mut self, b: Bottom) {
@@ -788,6 +832,7 @@ impl Native {
             let scratch = Self::grown(&mut self.scratch, scratch_bytes, &self.device, &mut self.retired, now)?;
             Ok::<_, String>((vertices, scratch))
         })();
+        self.stats.work_bytes = self.vertices.as_ref().map_or(0, |v| v.1) + self.scratch.as_ref().map_or(0, |v| v.1);
         let (vertices, scratch) = match buffers {
             Ok(b) => b,
             Err(e) => {
@@ -1129,7 +1174,7 @@ fn record_here(host: &crate::host::HostList, items: &[Item]) -> Option<bool> {
         if frame % 600 == 0 {
             let s = game.native.stats;
             tracing::info!(
-                "native ray tracing: {} bottom levels built, {} refitted, {} top levels built, {} turned down, {} given up (no top level named them), {} of those made again so far; {} MB of PC structures in {} MB of pools",
+                "native ray tracing: {} bottom levels built, {} refitted, {} top levels built, {} turned down, {} given up (no top level named them), {} of those made again so far; {} MB of PC structures in {} MB of pools ({} empty pools given back to the card so far), {} MB of working memory for the builds",
                 s.bottoms,
                 s.refits,
                 s.tops,
@@ -1137,7 +1182,9 @@ fn record_here(host: &crate::host::HostList, items: &[Item]) -> Option<bool> {
                 s.given_up,
                 s.made_again,
                 s.structure_bytes >> 20,
-                s.pool_bytes >> 20
+                s.pool_bytes >> 20,
+                s.pools_released,
+                s.work_bytes >> 20
             );
         }
     }

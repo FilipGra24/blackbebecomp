@@ -40,10 +40,13 @@ contributors. Thank you.
     no top level names for 300 frames is given up (and made again if one is named after all): a
     20-minute session ran without an error, the structures stayed near 630 MB, and making them
     takes 2 to 6 ms of the card's time a frame (it was 21 to 92).
-  - **The frame rate is still low in long sessions:** 8 to 13 frames a second in the first minute,
-    2 to 7 after it. Measured cause: the card's memory. Windows counts 12.4 to 14.7 GB in use
-    against a budget of about 10 GB on this 12 GB card, and over the budget every pass on the
-    card runs several times slower. Bringing that under the budget is the next work.
+    Pools of structures with nothing left in them go back to the card (800 MB in a 10-minute
+    session).
+  - **The frame rate is still low in the open world:** 3 to 6 frames a second at 5,000 to 8,000
+    draws, with the card busy 150 to 350 ms a frame. The card's memory is over its budget there
+    (11.5 to 14.7 GB counted against about 10 GB on this 12 GB card), but frames at like draw
+    counts are about as slow a little over the budget as far over it, so that alone is not the
+    cause. Not known yet what is; the same kind of frame replayed offline takes about 80 ms.
     `play --set VICTORY_RT_NATIVE=0` plays with the old path.
   - The first start after this update translates the shaders again (`victory warm` does it
     ahead: about 12 minutes here from a filled pipeline library).
