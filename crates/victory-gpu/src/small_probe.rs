@@ -272,7 +272,7 @@ fn a_block_the_card_has_filled_and_the_pcs_ram() {
         // SAFETY: our array and its size in bytes.
         unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), all.as_mut_ptr().cast(), (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) };
         // SAFETY: the flags word of each answer; bit 0: in the working set.
-        all.iter().filter(|e| unsafe { e.VirtualAttributes.Flags } & 1 != 0).count() * 4096 >> 20
+        (all.iter().filter(|e| unsafe { e.VirtualAttributes.Flags } & 1 != 0).count() * 4096) >> 20
     };
     let before = regions();
     // 3,900 textures of 16 KiB: 61 MiB of one block written by the card.
@@ -378,7 +378,7 @@ fn card_memory_made_resident_afterwards_and_the_pcs_ram() {
         // SAFETY: our array and its size in bytes.
         unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), all.as_mut_ptr().cast(), (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) };
         // SAFETY: the flags word of each answer; bit 0: in the working set.
-        all.iter().filter(|e| unsafe { e.VirtualAttributes.Flags } & 1 != 0).count() * 4096 >> 20
+        (all.iter().filter(|e| unsafe { e.VirtualAttributes.Flags } & 1 != 0).count() * 4096) >> 20
     };
     let free = || {
         // SAFETY: a structure of the size given, filled in by the call.

@@ -816,7 +816,7 @@ pub(crate) fn line() {
         s[5] / 1000,
         s[6] >> 20,
         s[7],
-        s[9] * TILE as u64 >> 20,
+        (s[9] * TILE as u64) >> 20,
     );
 }
 

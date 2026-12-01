@@ -693,7 +693,7 @@ mod tests {
             let mut walks = Vec::new();
             for _ in 0..3 {
                 let w = walk().expect("a walk");
-                walks.push((w.ms, w.pages * PAGE >> 20));
+                walks.push((w.ms, (w.pages * PAGE) >> 20));
             }
             let during = worst.swap(0, Relaxed);
             stop.store(true, Relaxed);

@@ -747,7 +747,7 @@ fn the_node_test_answered_by_the_pc_gives_the_candidate_s_instance_node() {
         (root + 8, down(0.25, 0.25), none),
         (root, bad, none),
         ((ROOT_AT >> 3) + 16, down(0.25, 0.25), miss),
-        ((ROOT_AT >> 3) + 16 | 6, down(0.25, 0.25), miss),
+        (((ROOT_AT >> 3) + 16) | 6, down(0.25, 0.25), miss),
     ];
     let mut data = vec![0u32; (NODES / 4) as usize];
     for (t, (pointer, ray, _)) in cases.iter().enumerate() {

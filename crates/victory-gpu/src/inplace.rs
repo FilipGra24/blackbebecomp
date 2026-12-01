@@ -1483,10 +1483,10 @@ fn window_lines() -> Vec<String> {
          ({} MB); {} placed textures known",
         pages,
         distinct.len(),
-        distinct.len() as u64 * K64 as u64 >> 20,
+        (distinct.len() as u64 * K64 as u64) >> 20,
         reach_pages,
         reach_distinct.len(),
-        reach_distinct.len() as u64 * K64 as u64 >> 20,
+        (reach_distinct.len() as u64 * K64 as u64) >> 20,
         textures.len(),
     ));
     let calls: Vec<u64> = MAP_CALLS.iter().map(|c| c.load(Ordering::Relaxed)).collect();

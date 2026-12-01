@@ -149,8 +149,8 @@ fn a_cpu_side_never_made_resident() {
     let say = |what: &str, at: usize| {
         let (local, shared) = in_use(&adapter);
         let (there, locked) = pages_there(at, SIZE as usize);
-        println!("{what}: card {local} MiB, PC memory shared with it {shared} MiB; of the buffer's pages {} MiB in the working set, {} MiB locked", there * 4096 >> 20, locked * 4096 >> 20);
-        (shared, there * 4096 >> 20)
+        println!("{what}: card {local} MiB, PC memory shared with it {shared} MiB; of the buffer's pages {} MiB in the working set, {} MiB locked", (there * 4096) >> 20, (locked * 4096) >> 20);
+        (shared, (there * 4096) >> 20)
     };
     let (start, _) = say("start", 0x10000);
 
@@ -371,8 +371,8 @@ fn a_cpu_side_gives_its_pages_back() {
     let after = free();
     println!(
         "DiscardVirtualMemory says {code} in {took:?}; of the buffer's pages in the working set: {} MiB before, {} MiB after; the PC's available memory: {before} MiB, written {written}, given back {after}",
-        there * 4096 >> 20,
-        left * 4096 >> 20
+        (there * 4096) >> 20,
+        (left * 4096) >> 20
     );
     assert_eq!(code, 0, "the host takes the call for this memory");
     assert_eq!(left, 0, "no page of it stays in the working set");
@@ -440,7 +440,7 @@ fn what_a_card_heap_adds_to_the_process() {
     println!("new allocations after one 64 MiB heap and one 64 MiB committed buffer on the card ({} in all):", new.len());
     for (base, bytes, private) in new.iter().take(8) {
         let (there, _) = pages_there(*base, (*bytes as usize).min(256 << 20));
-        println!("  {base:#x}: {} MiB reserved, private {private}, {} MiB of it in the working set", bytes >> 20, there * 4096 >> 20);
+        println!("  {base:#x}: {} MiB reserved, private {private}, {} MiB of it in the working set", (bytes) >> 20, (there * 4096) >> 20);
     }
     drop((heap, committed));
 }
