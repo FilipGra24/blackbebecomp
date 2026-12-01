@@ -82,6 +82,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // The title's own ray tracing runs (its structure builder and ray programs);
     // `play --set VICTORY_BVH_BUILDER=0` plays without it.
     ("VICTORY_BVH_BUILDER", "1"),
+    // The title's ray walks are answered by the PC's own ray tracing, over PC structures made on
+    // the card of the title's (needs a card with ray queries). `play --set VICTORY_RT_NATIVE=0`:
+    // the node test computed in shader code, as before.
+    ("VICTORY_RT_NATIVE", "1"),
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),

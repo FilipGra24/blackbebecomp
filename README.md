@@ -23,8 +23,9 @@ contributors. Thank you.
 **Status, 1 December 2026.** Two additions since 28 November. Measured on a GeForce RTX 4070
 (32 GB of RAM), 1920x1080 inside upscaled to 2560x1440.
 
-- *The title's ray tracing on the PC's own ray-tracing hardware* (experimental, **off by default**:
-  `play --set VICTORY_RT_NATIVE=1`; needs a card with DirectX Raytracing tier 1.1). The title walks
+- *The title's ray tracing on the PC's own ray-tracing hardware*, **on by default** since
+  1 December (`play --set VICTORY_RT_NATIVE=0` plays with the old path; it needs a card with
+  DirectX Raytracing tier 1.1, and on a card without it the switch must be set to 0). The title walks
   its ray-tracing structures in its own compute programs; the one step the console does in hardware,
   the test of a ray against a node, was computed in translated shader code here. With the switch
   that step is answered by a PC ray query over PC structures made on the card from the title's
@@ -39,9 +40,9 @@ contributors. Thank you.
     structures are not given up yet when the title drops its own (2.1 GB of the card's memory after
     4.5 minutes of play), and they are rebuilt more often than needed (21 to 92 ms of the card's
     time a frame). That session ended after 13.6 minutes with the card lost: the PC structures
-    had grown to 5.6 GB. Both are next. Until then the switch is for looking, not for playing.
-  - The first start with the switch translates the shaders again (`victory warm --set
-    VICTORY_RT_NATIVE=1` does it ahead: about 12 minutes here from a filled pipeline library).
+    had grown to 5.6 GB. Both are next. Until they are fixed, play long sessions with `--set VICTORY_RT_NATIVE=0`.
+  - The first start after this update translates the shaders again (`victory warm` does it
+    ahead: about 12 minutes here from a filled pipeline library).
 - *The title's memory on the card.* The copies of title memory that draws read take card memory
   only for the 64 KiB pieces in use and are sent from the title's memory without a second copy in
   RAM (`VICTORY_WINDOWS_SPARSE`, `VICTORY_WINDOWS_DIRECT`, both on; `=0` turns each off): what the
