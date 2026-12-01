@@ -74,6 +74,7 @@ pub const NATIVE_FIRST: u32 = 4096 - NATIVE_SLOTS;
 /// queries of other kinds.
 pub const NATIVE_COUNTS: u32 = 4000;
 /// Entries the table has room for (and structure views after it).
+#[allow(dead_code)]
 pub const NATIVE_STRUCTURES: u32 = NATIVE_SLOTS - 1;
 /// Entries a shader looks at.
 const NATIVE_LOOKED: u32 = 8;
