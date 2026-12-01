@@ -38,7 +38,8 @@ contributors. Thank you.
     1.3 to 4.5 frames a second where the default path has 9 to 11. Two known causes: the PC
     structures are not given up yet when the title drops its own (2.1 GB of the card's memory after
     4.5 minutes of play), and they are rebuilt more often than needed (21 to 92 ms of the card's
-    time a frame). Both are next. Until then the switch is for looking, not for playing.
+    time a frame). That session ended after 13.6 minutes with the card lost: the PC structures
+    had grown to 5.6 GB. Both are next. Until then the switch is for looking, not for playing.
   - The first start with the switch translates the shaders again (`victory warm --set
     VICTORY_RT_NATIVE=1` does it ahead: about 12 minutes here from a filled pipeline library).
 - *The title's memory on the card.* The copies of title memory that draws read take card memory
