@@ -65,7 +65,7 @@ fn book() -> Option<&'static Mutex<Book>> {
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
-        ];
+];
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
             let path = dir.join(file);
             if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
