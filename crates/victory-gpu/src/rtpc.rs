@@ -594,11 +594,10 @@ impl Builder {
     /// the old one, so it is retired, not released).
     fn ensure_as(&mut self, dest: u64, kind: Kind, need: u64) -> Result<(), String> {
         let have = self.table.get(&dest).map(|a| (a.size, a.kind));
-        if let Some((size, k)) = have {
-            if k == kind && size >= need {
+        if let Some((size, k)) = have
+            && k == kind && size >= need {
                 return Ok(());
             }
-        }
         // A smaller one of the same kind grows; one of another kind is replaced at the size asked.
         let size = grown_size(0, need).unwrap_or(AS_ALIGN);
         let (resource, gpu_va, slot) = if size <= POOLED_MAX {
@@ -627,12 +626,11 @@ impl Builder {
     }
 
     fn ensure_scratch(&mut self, need: u64) -> Result<u64, String> {
-        if let Some((r, size)) = &self.scratch {
-            if *size >= need {
+        if let Some((r, size)) = &self.scratch
+            && *size >= need {
                 // SAFETY: our resource.
                 return Ok(unsafe { r.GetGPUVirtualAddress() });
             }
-        }
         let size = need.max(1 << 20).next_multiple_of(1 << 20);
         let r = self.committed(D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?;
         // SAFETY: our resource.
@@ -646,12 +644,11 @@ impl Builder {
 
     /// The instance pass's lookup table, remade if a BLAS was added or moved; its PC address and entry count.
     fn ensure_lookup(&mut self) -> Result<(u64, u32), String> {
-        if !self.lookup_dirty {
-            if let Some((r, n)) = &self.lookup {
+        if !self.lookup_dirty
+            && let Some((r, n)) = &self.lookup {
                 // SAFETY: our resource.
                 return Ok((unsafe { r.GetGPUVirtualAddress() }, *n));
             }
-        }
         let standin = self.standin.as_ref().map(|s| unsafe { s.0.GetGPUVirtualAddress() }).unwrap_or(0);
         let mut words = gpu_table(self.table.iter().filter(|(_, a)| a.kind == Kind::Bottom).map(|(c, a)| (*c, a.gpu_va)));
         let n = (words.len() / 4) as u32;
@@ -716,7 +713,7 @@ impl Builder {
         let dest = rd64(d);
         let (ty, title_flags, n, layout, descs) = (rd32(d + 8), rd32(d + 12), rd32(d + 16), rd32(d + 20), rd64(d + 24));
         let source = rd64(d + 32);
-        if dest == 0 || dest % AS_ALIGN != 0 {
+        if dest == 0 || !dest.is_multiple_of(AS_ALIGN) {
             return Err(format!("dest {dest:#x} is not a 256-aligned address"));
         }
         if layout > 1 {
@@ -894,12 +891,11 @@ impl Builder {
                     let need = if p.update { p.prebuild.UpdateScratchDataSizeInBytes } else { p.prebuild.ScratchDataSizeInBytes };
                     p.scratch_at = scratch_total;
                     scratch_total += need.max(AS_ALIGN).next_multiple_of(AS_ALIGN);
-                    if !p.update {
-                        if let Err(e) = self.ensure_as(p.dest, p.kind, p.prebuild.ResultDataMaxSizeInBytes) {
+                    if !p.update
+                        && let Err(e) = self.ensure_as(p.dest, p.kind, p.prebuild.ResultDataMaxSizeInBytes) {
                             out.refused.push(format!("dest {:#x}: {e}", p.dest));
                             continue;
                         }
-                    }
                     plans.push(p);
                 }
                 Err(e) => out.refused.push(format!("dest {:#x}: {e}", rd64(*d))),
@@ -917,12 +913,11 @@ impl Builder {
             }
         };
         let any_tlas = plans.iter().any(|p| p.tlas.is_some());
-        if any_tlas {
-            if let Err(e) = self.ensure_standin(list) {
+        if any_tlas
+            && let Err(e) = self.ensure_standin(list) {
                 out.refused.push(format!("stand-in BLAS: {e}"));
                 return out;
             }
-        }
         let lookup = if any_tlas {
             match self.ensure_lookup() {
                 Ok(l) => Some(l),
@@ -1066,12 +1061,11 @@ impl Builder {
             }
             // The compacted size each structure got is kept (read on the CPU by a later COMPACT copy).
             for a in self.table.values_mut() {
-                if let Some((buf, at)) = &a.compacted {
-                    if buf.as_raw() == pbuf.as_raw() {
+                if let Some((buf, at)) = &a.compacted
+                    && buf.as_raw() == pbuf.as_raw() {
                         let at = *at;
                         a.compacted = compacted_rb.iter().find(|(o, _)| *o == at).map(|(_, rb)| (rb.clone(), 0));
                     }
-                }
             }
             barriers(list, vec![transition(&pbuf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             self.retired.push(pbuf);
@@ -1088,14 +1082,14 @@ impl Builder {
         if mode > 1 {
             return Err(format!("copy mode {mode:#x}"));
         }
-        if dst == 0 || dst % AS_ALIGN != 0 {
+        if dst == 0 || !dst.is_multiple_of(AS_ALIGN) {
             return Err(format!("copy dest {dst:#x} is not a 256-aligned address"));
         }
         let s = self.table.get(&src).ok_or_else(|| format!("copy source {src:#x} has no PC structure"))?;
         let compact = mode == 1 && s.flags & ALLOW_COMPACTION != 0;
         let mut need = s.size;
-        if compact {
-            if let Some((rb, at)) = &s.compacted {
+        if compact
+            && let Some((rb, at)) = &s.compacted {
                 let mut p = std::ptr::null_mut();
                 // SAFETY: our read-back buffer; a value not yet written reads as 0 (a new committed buffer is zeroed).
                 unsafe {
@@ -1108,7 +1102,6 @@ impl Builder {
                     }
                 }
             }
-        }
         let (kind, flags, shape, src_va) = (s.kind, s.flags, s.shape.clone(), s.gpu_va);
         if dst == src {
             return Ok(());

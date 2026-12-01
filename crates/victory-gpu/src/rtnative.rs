@@ -95,7 +95,7 @@ pub fn header(m: &dyn Memory, va: u64) -> Option<Header> {
         && h.elements >= 1
         && h.elements < 1 << 24
         && h.first >= 64
-        && h.first % 64 == 0
+        && h.first.is_multiple_of(64)
         && h.first < 1 << 30
         && (h.root as i32) > 0
         && h.root >> 3 >= 1

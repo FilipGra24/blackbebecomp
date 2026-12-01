@@ -1171,7 +1171,7 @@ fn record_here(host: &crate::host::HostList, items: &[Item]) -> Option<bool> {
         game.frame = frame;
         // (What a list recorded 16 frames ago used has run.)
         game.native.tick(16);
-        if frame % 600 == 0 {
+        if frame.is_multiple_of(600) {
             let s = game.native.stats;
             tracing::info!(
                 "native ray tracing: {} bottom levels built, {} refitted, {} top levels built, {} turned down, {} given up (no top level named them), {} of those made again so far; {} MB of PC structures in {} MB of pools ({} empty pools given back to the card so far), {} MB of working memory for the builds",
