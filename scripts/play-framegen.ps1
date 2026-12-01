@@ -1,9 +1,9 @@
-# One-click start of the title on trustno1-coder/VIctory-NVIDIA (foxhound base): DLSS Super Resolution + DLSS frame generation.
+# One-click start of the title on an earlier build-NVIDIA (the base base): DLSS Super Resolution + DLSS frame generation.
 # PLAY_FRAMEGEN.cmd runs this. What it does, in order:
 #   1. finds the game folder (game_dir.txt in the repository folder, else a search of every drive)
-#   2. backs up the saves (%LOCALAPPDATA%\victory\data\7952987A) and checks every file by SHA-256
+#   2. backs up the saves (%LOCALAPPDATA%\blackbebe\data\7952987A) and checks every file by SHA-256
 #   3. gets NVIDIA's DLSS files once (scripts\get-nvidia-sdks.ps1, from github.com/NVIDIA-RTX/Streamline)
-#   4. starts scripts\play-foxhound.ps1, which builds the layer the first time (a few minutes)
+#   4. starts scripts\play-base.ps1, which builds the layer the first time (a few minutes)
 # Modes: 1 Series X 1440p + DLSS Quality + frame generation 2x (default)
 #        2 same without frame generation
 #        3 Series S + DLSS Quality + frame generation 2x (faster, softer)
@@ -52,7 +52,7 @@ switch ($Mode) {
     '6' { $opts = @{ Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
 }
 $sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
-$victory = Join-Path $repo 'target\release\victory.exe'
+$blackbebe = Join-Path $repo 'target\release\blackbebe.exe'
 $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
 $isWin11 = [Environment]::OSVersion.Version.Build -ge 22000
 $hagsOff = ($hags -eq 1) -or ($null -eq $hags -and -not $isWin11)
@@ -69,17 +69,17 @@ if ($Check) {
     Write-Host "game:    $gameExe"
     Write-Host "mode:    $Mode ($what)"
     Write-Host "DLSS:    $(if (Test-Path (Join-Path $sl 'sl.interposer.dll')) { 'present' } else { 'not yet (downloaded at first start)' })"
-    Write-Host "built:   $(if (Test-Path $victory) { 'yes' } else { 'no (built at first start)' })"
+    Write-Host "built:   $(if (Test-Path $blackbebe) { 'yes' } else { 'no (built at first start)' })"
     Write-Host "HAGS:    $hagsText"
     exit 0
 }
-if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host 'The game is already running. Close it first.'; exit 1 }
+if (Get-Process blackbebe -ErrorAction SilentlyContinue) { Write-Host 'The game is already running. Close it first.'; exit 1 }
 
 # 2. Saves backup, verified file by file.
 if (-not $NoBackup) {
-    $src = Join-Path $env:LOCALAPPDATA 'victory\data\7952987A'
+    $src = Join-Path $env:LOCALAPPDATA 'blackbebe\data\7952987A'
     if (Test-Path $src) {
-        $root = if (Test-Path 'D:\') { 'D:\victory-save-backups' } else { Join-Path $env:USERPROFILE 'victory-save-backups' }
+        $root = if (Test-Path 'D:\') { 'D:\blackbebe-save-backups' } else { Join-Path $env:USERPROFILE 'blackbebe-save-backups' }
         $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
         New-Item -ItemType Directory -Force $root | Out-Null
         Copy-Item $src $dst -Recurse -Force
@@ -104,21 +104,21 @@ if (-not (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
 }
 if ($hagsOff) { Write-Host 'Hardware-accelerated GPU scheduling is off: frame generation will not work until it is on.' }
 
-# 4. Start (play-foxhound.ps1 builds target\release\victory.exe the first time).
-if (-not (Test-Path $victory)) { Write-Host 'First start: building the layer, a few minutes ...' }
+# 4. Start (play-base.ps1 builds target\release\blackbebe.exe the first time).
+if (-not (Test-Path $blackbebe)) { Write-Host 'First start: building the layer, a few minutes ...' }
 Write-Host "Starting the title: $what"
 Write-Host 'In the game: F1 settings menu, F3 stats panel. Keep this window open while playing.'
-$env:VICTORY_GAME_DIR = $GameDir
+$env:BLACKBEBE_GAME_DIR = $GameDir
 $ErrorActionPreference = 'Continue'
-# foxhound reads these but play-foxhound.ps1 does not set them: AnyXboxX's worker pools for 16/24+ logical CPUs
-# (measured on an RTX 4070 SUPER: heavy scenes +22-29 %) and Vice-Tay's placed order. TITLE_NO_TUNE=1: leave them out.
+# the base reads these but play-base.ps1 does not set them: an earlier build worker pools for 16/24+ logical CPUs
+# (measured on an RTX 4070 SUPER: heavy scenes +22-29 %) and an earlier build placed order. TITLE_NO_TUNE=1: leave them out.
 $cpus = [Environment]::ProcessorCount
-$more = @{ VICTORY_PLACED_ORDER = '1' }
-if ($cpus -ge 24) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '8' }
-elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '6' }
-# Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
-if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
-if ($env:TITLE_NO_TUNE -eq '1') { $more = @{}; Write-Host 'TITLE_NO_TUNE=1: foxhound defaults (no pool or placed-order tuning).' }
+$more = @{ BLACKBEBE_PLACED_ORDER = '1' }
+if ($cpus -ge 24) { $more.BLACKBEBE_THIN_THREADS = '12'; $more.BLACKBEBE_UNDER_THREADS = '8'; $more.BLACKBEBE_LAND_THREADS = '8' }
+elseif ($cpus -ge 16) { $more.BLACKBEBE_THIN_THREADS = '12'; $more.BLACKBEBE_UNDER_THREADS = '8'; $more.BLACKBEBE_LAND_THREADS = '6' }
+# Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in an earlier build heavy scenes), one more pipeline worker.
+if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.BLACKBEBE_LAND_THREADS = '12'; $more.BLACKBEBE_PIPELINE_WORKERS = '4' }
+if ($env:TITLE_NO_TUNE -eq '1') { $more = @{}; Write-Host 'TITLE_NO_TUNE=1: the base defaults (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
 $opts.More = $more
 # RTX 50 cards do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).
@@ -136,11 +136,11 @@ if ($Mode -in @('5', '6')) {
         param($r)
         $end = (Get-Date).AddMinutes(15)
         while ((Get-Date) -lt $end) {
-            $p = Get-Process victory -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$r*" }
+            $p = Get-Process blackbebe -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$r*" }
             if ($p) { $p | ForEach-Object { $_.PriorityClass = 'High' }; break }
             Start-Sleep -Seconds 2
         }
     }
     Write-Host 'Extreme: the game process goes to High priority once it starts.'
 }
-& (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Exe $gameExe -Build release @opts
+& (Join-Path $PSScriptRoot 'play-base.ps1') -Exe $gameExe -Build release @opts

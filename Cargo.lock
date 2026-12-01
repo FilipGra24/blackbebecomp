@@ -629,25 +629,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
-name = "victory"
+name = "blackbebe"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
  "clap",
  "memchr",
- "victory-core",
- "victory-formats",
- "victory-game",
- "victory-hle",
- "victory-loader",
- "victory-pe",
- "victory-shader",
+ "blackbebe-core",
+ "blackbebe-formats",
+ "blackbebe-game",
+ "blackbebe-hle",
+ "blackbebe-loader",
+ "blackbebe-pe",
+ "blackbebe-shader",
  "walkdir",
 ]
 
 [[package]]
-name = "victory-core"
+name = "blackbebe-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -659,11 +659,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "victory-formats"
+name = "blackbebe-formats"
 version = "0.1.0"
 
 [[package]]
-name = "victory-game"
+name = "blackbebe-game"
 version = "0.1.0"
 dependencies = [
  "memchr",
@@ -671,32 +671,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "victory-gpu"
+name = "blackbebe-gpu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
  "tempfile",
  "tracing",
- "victory-formats",
- "victory-pipeline",
- "victory-shader",
+ "blackbebe-formats",
+ "blackbebe-pipeline",
+ "blackbebe-shader",
  "windows",
  "windows-sys",
  "zlib-rs",
 ]
 
 [[package]]
-name = "victory-hle"
+name = "blackbebe-hle"
 version = "0.1.0"
 dependencies = [
  "opus-pure",
  "tempfile",
  "tracing",
- "victory-formats",
- "victory-gpu",
- "victory-loader",
- "victory-pe",
+ "blackbebe-formats",
+ "blackbebe-gpu",
+ "blackbebe-loader",
+ "blackbebe-pe",
  "windows",
  "windows-core",
  "windows-sys",
@@ -704,7 +704,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "victory-loader"
+name = "blackbebe-loader"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -712,13 +712,13 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
- "victory-core",
- "victory-pe",
+ "blackbebe-core",
+ "blackbebe-pe",
  "windows-sys",
 ]
 
 [[package]]
-name = "victory-pe"
+name = "blackbebe-pe"
 version = "0.1.0"
 dependencies = [
  "object",
@@ -726,18 +726,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "victory-pipeline"
+name = "blackbebe-pipeline"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
  "tempfile",
  "tracing",
- "victory-core",
+ "blackbebe-core",
 ]
 
 [[package]]
-name = "victory-shader"
+name = "blackbebe-shader"
 version = "0.1.0"
 dependencies = [
  "thiserror",
