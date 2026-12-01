@@ -41,7 +41,8 @@ pub const TOPS: usize = 15;
 const TABLE_BYTES: u64 = 16 + 16 * TOPS as u64;
 
 const PRELUDE: &str = r#"
-cbuffer C : register(b0) { uint vaLo; uint vaHi; uint count; uint outAt; uint entry; uint lookupCount; uint pad0; uint pad1; };
+cbuffer C : register(b0) { uint vaLo; uint vaHi; uint count; uint outAt; uint entry; uint lookupCount; uint stamp; uint pad1; };
+static const uint MARKS = 131072;
 ByteAddressBuffer directory : register(t0);            // title memory by address: two dwords a 64 KiB page
 RWByteAddressBuffer copies[] : register(u0, space1);   // its numbered copies (0: none)
 // Where the 64-byte node at address + off is: (copy, byte).
@@ -58,7 +59,7 @@ bool finite(uint3 v) { return all((v & 0x7f800000) != 0x7f800000); }
 
 /// A bottom level's triangle nodes as triangles.
 const LEAVES: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), DescriptorTable(UAV(u0, space=1, numDescriptors=unbounded, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), UAV(u0), SRV(t1), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), DescriptorTable(UAV(u0, space=1, numDescriptors=unbounded, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), UAV(u0), SRV(t1), UAV(u1), UAV(u2)"
 RWByteAddressBuffer vertices : register(u0);
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -99,10 +100,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 /// A top level's instance nodes as PC instances, and its table entry.
 const INSTANCES: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), DescriptorTable(UAV(u0, space=1, numDescriptors=unbounded, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), UAV(u0), SRV(t1), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), DescriptorTable(UAV(u0, space=1, numDescriptors=unbounded, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), UAV(u0), SRV(t1), UAV(u1), UAV(u2)"
 RWByteAddressBuffer instances : register(u0);
-ByteAddressBuffer lookup : register(t1);   // sorted (title address low, high, PC address low, high)
+ByteAddressBuffer lookup : register(t1);   // sorted, 24 bytes each: title address low, high, PC address low, high, the mark's number
 RWByteAddressBuffer table : register(u1);
+RWByteAddressBuffer marks : register(u2);  // a dword a bottom level: when a top level last named it; then the ones named that have no PC structure
 bool less64(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -119,6 +121,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint hi = vaHi + (lo < vaLo ? 1u : 0u);
         uint4 e = top ? uint4(lo | (h3.x & 7), hi, h3.x, h3.y / 64) : uint4(0, 0, 0, 0);
         table.Store4(16 + 16 * entry, e);
+        // (After the marks: the count they are of, for the host to know a copy of them by.)
+        marks.Store(4 * MARKS + 8 * 256, stamp + 1);
     }
     uint4 r0 = uint4(asuint(1.0), 0, 0, 0), r1 = uint4(0, asuint(1.0), 0, 0), r2 = uint4(0, 0, asuint(1.0), 0);
     uint4 last = uint4(0, 0, 0, 0);
@@ -139,14 +143,23 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint lo = 0, hi = lookupCount;
         [loop] while (lo < hi) {
             uint mid = (lo + hi) / 2;
-            if (less64(lookup.Load2(mid * 16), blas)) lo = mid + 1; else hi = mid;
+            if (less64(lookup.Load2(mid * 24), blas)) lo = mid + 1; else hi = mid;
         }
         uint2 pc = uint2(0, 0);
-        if (lo < lookupCount) {
-            uint4 e = lookup.Load4(lo * 16);
-            if (e.x == blas.x && e.y == blas.y) pc = e.zw;
-        }
         bool rootless = (meta.z & 0x3fffffff) == 0x3fffffff;
+        if (lo < lookupCount) {
+            uint4 e = lookup.Load4(lo * 24);
+            if (e.x == blas.x && e.y == blas.y) {
+                pc = e.zw;
+                // Named now: the host keeps what top levels name.
+                uint mark = lookup.Load(lo * 24 + 16);
+                if (mark < MARKS) marks.Store(4 * mark, stamp);
+            }
+        }
+        if (pc.x == 0 && pc.y == 0 && !rootless && (blas.x != 0 || blas.y != 0)) {
+            // Named, and no PC structure: said, for the host to make it again if it gave it up.
+            marks.Store2(4 * MARKS + 8 * (((blas.x >> 8) ^ (blas.y * 31)) & 255), blas);
+        }
         bool ok = (pc.x != 0 || pc.y != 0) && !rootless && det != 0 && (asuint(det) & 0x7f800000) != 0x7f800000;
         if (ok) {
             float3 i0 = float3(c0.x, c1.x, c2.x) / det, i1 = float3(c0.y, c1.y, c2.y) / det, i2 = float3(c0.z, c1.z, c2.z) / det;
@@ -213,6 +226,11 @@ struct Bottom {
     /// Triangle nodes it has room for (two PC triangles each).
     leaves: u32,
     updatable: bool,
+    /// Its dword of the marks ([`MARKS`]; `u32::MAX`: none left).
+    id: u32,
+    /// When it was made, and when a top level was last seen to name it.
+    made: u64,
+    named: u64,
 }
 
 struct Top {
@@ -222,6 +240,8 @@ struct Top {
     descs: ID3D12Resource,
     entry: usize,
     built: u64,
+    /// When the title last built it.
+    asked: u64,
 }
 
 struct Pool {
@@ -238,6 +258,10 @@ pub struct Stats {
     pub refused: u64,
     pub structure_bytes: u64,
     pub pool_bytes: u64,
+    /// Bottom levels no top level named for [`GRACE`] counts, given up; and
+    /// those of them made again because one was named after all.
+    pub given_up: u64,
+    pub made_again: u64,
 }
 
 /// What one [`Native::record`] did.
@@ -249,6 +273,24 @@ pub struct Outcome {
     pub refused: Vec<String>,
 }
 
+/// Bottom levels with a mark of their own (the pass's `MARKS`), and places
+/// for the ones named that have no PC structure.
+const MARKS: u32 = 1 << 17;
+const MISSING: u32 = 256;
+const MARK_BYTES: u64 = 4 * MARKS as u64 + 8 * MISSING as u64 + 256;
+/// Counts a bottom level given up is kept after it left the instances
+/// pass's table: every top level is built again within [`AGAIN`] counts, so
+/// none names it any more when it goes.
+const KEPT: u64 = 96;
+/// Counts ([`Native::tick`]) a bottom level is kept without a top level
+/// naming it, counts between two looks at the marks, counts until a look's
+/// copy is read (the list that made it has run), and counts after which a
+/// top level the title did not build is built again from what is there
+/// (its instances are named again, and it names nothing given up).
+const GRACE: u64 = 300;
+const LOOK: u64 = 32;
+const LOOK_READ: u64 = 8;
+const AGAIN: u64 = 32;
 const POOLED_MAX: u64 = 4 << 20;
 const POOL_CHUNK: u64 = 32 << 20;
 
@@ -277,6 +319,19 @@ pub struct Native {
     retired: Vec<(u64, ID3D12Resource)>,
     retired_ranges: Vec<(u64, usize, u64, u64)>,
     now: u64,
+    /// See [`MARKS`]: the buffer the instances pass marks in, zeros to clear
+    /// its second part with, the copy of it not read yet (with its count),
+    /// and when the last copy was made.
+    marks: ID3D12Resource,
+    zeros: ID3D12Resource,
+    pending: Option<(ID3D12Resource, u64)>,
+    looked: u64,
+    free_ids: Vec<u32>,
+    next_id: u32,
+    /// Bottom levels given up, with their triangle nodes; those of them a
+    /// top level named since.
+    gone: HashMap<u64, u32>,
+    wanted: Vec<u64>,
     pub stats: Stats,
 }
 
@@ -312,6 +367,8 @@ impl Native {
         let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &leaves) }.map_err(|e| format!("CreateRootSignature: {e}"))?;
         let (leaves, instances) = (pso(&root, &leaves)?, pso(&root, &instances)?);
         let table = committed(&device, D3D12_HEAP_TYPE_DEFAULT, TABLE_BYTES.next_multiple_of(256), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?;
+        let marks = committed(&device, D3D12_HEAP_TYPE_DEFAULT, MARK_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?;
+        let zeros = committed(&device, D3D12_HEAP_TYPE_UPLOAD, 8 * u64::from(MISSING), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         Ok(Native {
             device,
             root,
@@ -329,6 +386,14 @@ impl Native {
             retired: Vec::new(),
             retired_ranges: Vec::new(),
             now: 0,
+            marks,
+            zeros,
+            pending: None,
+            looked: 0,
+            free_ids: Vec::new(),
+            next_id: 0,
+            gone: HashMap::new(),
+            wanted: Vec::new(),
             stats: Stats::default(),
         })
     }
@@ -368,6 +433,84 @@ impl Native {
 
     fn retire(&mut self, r: ID3D12Resource) {
         self.retired.push((self.now, r));
+    }
+
+    fn new_id(&mut self) -> u32 {
+        if let Some(id) = self.free_ids.pop() {
+            return id;
+        }
+        if self.next_id >= MARKS {
+            return u32::MAX;
+        }
+        self.next_id += 1;
+        self.next_id - 1
+    }
+
+    /// The last copy of the marks, once the list that made it has run: each
+    /// bottom level's last naming, and the ones named that were given up.
+    /// Then the bottom levels nothing named for [`GRACE`] counts are given up.
+    fn read_marks(&mut self) {
+        let Some((_, at)) = &self.pending else { return };
+        if self.now < at + LOOK_READ {
+            return;
+        }
+        let Some((back, at)) = self.pending.take() else { return };
+        let mut p = std::ptr::null_mut();
+        // SAFETY: a read-back buffer of MARK_BYTES (zeros until its copy has run).
+        let words: Vec<u32> = unsafe {
+            if back.Map(0, None, Some(&mut p)).is_err() {
+                return;
+            }
+            let w = std::slice::from_raw_parts(p.cast::<u32>(), (MARK_BYTES / 4) as usize).to_vec();
+            back.Unmap(0, None);
+            w
+        };
+        if words[(MARKS + 2 * MISSING) as usize] != at as u32 + 1 {
+            // The list with the copy has not run yet (or never will): later,
+            // and after a while another look.
+            if self.now < at + 4 * LOOK {
+                self.pending = Some((back, at));
+            }
+            return;
+        }
+        for b in self.bottoms.values_mut() {
+            let Some(&stamp) = words.get(b.id as usize) else { continue };
+            let stamp = u64::from(stamp);
+            if b.id < MARKS && stamp >= b.made && stamp <= at {
+                b.named = b.named.max(stamp);
+            }
+        }
+        for k in 0..MISSING as usize {
+            let va = u64::from(words[MARKS as usize + 2 * k]) | u64::from(words[MARKS as usize + 2 * k + 1]) << 32;
+            if va != 0 && self.gone.contains_key(&va) && !self.wanted.contains(&va) {
+                self.wanted.push(va);
+            }
+        }
+        // Not named up to this look, for GRACE counts: out of the table now
+        // (a top level built from here on that names it says so, and it is
+        // made again), and gone when every top level has been built again.
+        let dead: Vec<u64> = self.bottoms.iter().filter(|(_, b)| b.id != u32::MAX && b.named.max(b.made) + GRACE < at).map(|(va, _)| *va).collect();
+        for va in dead {
+            let Some(b) = self.bottoms.remove(&va) else { continue };
+            self.free_ids.push(b.id);
+            if self.gone.len() > 1 << 20 {
+                self.gone.clear();
+            }
+            self.gone.insert(va, b.leaves);
+            self.stats.structure_bytes -= b.size;
+            let when = self.now + KEPT;
+            match b.slot {
+                Some((pool, off)) => self.retired_ranges.push((when, pool, off, b.size)),
+                None => self.retired.push((when, b.resource)),
+            }
+            self.lookup_dirty = true;
+            self.stats.given_up += 1;
+        }
+    }
+
+    /// For tests: the counts of [`Native::tick`] so far.
+    pub fn now(&self) -> u64 {
+        self.now
     }
 
     fn storage(&mut self, size: u64) -> Result<(ID3D12Resource, u64, Option<(usize, u64)>), String> {
@@ -459,6 +602,29 @@ impl Native {
     /// descriptor heaps are not touched (`at.copies` is in the bound one).
     pub fn record(&mut self, list: &ID3D12GraphicsCommandList4, at: &Bound, items: &[Item]) -> Outcome {
         let mut out = Outcome::default();
+        self.read_marks();
+        // The title's own top levels of this call (the others below are ours).
+        let asked: Vec<u64> = items.iter().filter_map(|i| if let Item::Top { va, .. } = i { Some(*va) } else { None }).collect();
+        // Before the title's: bottom levels given up that a top level named
+        // since (a few a call), and top levels the title has not built for a
+        // while, from what is there now.
+        let mut all: Vec<Item> = Vec::new();
+        let again = self.wanted.len().min(64);
+        for va in self.wanted.drain(..again).collect::<Vec<_>>() {
+            if !self.bottoms.contains_key(&va)
+                && let Some(leaves) = self.gone.remove(&va)
+            {
+                all.push(Item::Bottom { va, triangles: leaves, update: false });
+                self.stats.made_again += 1;
+            }
+        }
+        all.extend_from_slice(items);
+        for (va, t) in &self.tops {
+            if t.built + AGAIN < self.now && !asked.contains(va) {
+                all.push(Item::Top { va: *va, instances: t.instances });
+            }
+        }
+        let items = &all[..];
         // ---- bottom levels: what each needs ----
         struct Job {
             va: u64,
@@ -504,15 +670,26 @@ impl Native {
             // title builds what moves anew every frame; the card runs lists
             // in order, so what read the old one has read it).
             let dest = if update || have.is_some_and(|h| h.0 == leaves) {
-                self.bottoms[&va].va
+                let now = self.now;
+                let b = self.bottoms.get_mut(&va).expect("it is there");
+                // (Built again: as good as named.)
+                b.named = now;
+                b.va
             } else {
-                if let Some(old) = self.bottoms.remove(&va) {
-                    self.drop_bottom(old);
-                }
+                let id = match self.bottoms.remove(&va) {
+                    Some(old) => {
+                        let id = old.id;
+                        self.drop_bottom(old);
+                        id
+                    }
+                    None => self.new_id(),
+                };
+                self.gone.remove(&va);
                 let size = align(pre.ResultDataMaxSizeInBytes);
                 match self.storage(size) {
                     Ok((resource, pc, slot)) => {
-                        self.bottoms.insert(va, Bottom { resource, va: pc, size, slot, leaves, updatable: true });
+                        let now = self.now;
+                        self.bottoms.insert(va, Bottom { resource, va: pc, size, slot, leaves, updatable: true, id, made: now, named: now });
                         self.lookup_dirty = true;
                         pc
                     }
@@ -558,7 +735,7 @@ impl Native {
                         Some(e) => e,
                         None => {
                             // The one built longest ago gives its entry up.
-                            let Some((&gone, _)) = self.tops.iter().min_by_key(|t| t.1.built) else {
+                            let Some((&gone, _)) = self.tops.iter().min_by_key(|t| t.1.asked) else {
                                 out.refused.push(format!("top level {va:#x}: no entry"));
                                 continue;
                             };
@@ -584,7 +761,7 @@ impl Native {
                         // SAFETY: our resource.
                         let pc = unsafe { resource.GetGPUVirtualAddress() };
                         self.entries[entry] = va;
-                        self.tops.insert(va, Top { resource, va: pc, instances: room, descs, entry, built: self.now });
+                        self.tops.insert(va, Top { resource, va: pc, instances: room, descs, entry, built: self.now, asked: self.now });
                         out.views.push((entry, pc));
                     }
                     Err(e) => {
@@ -620,7 +797,8 @@ impl Native {
         };
         // SAFETY: our resources.
         let scratch_va = unsafe { scratch.GetGPUVirtualAddress() };
-        let consts = |va: u64, count: u32, out_at: u64, entry: u32, lookup: u32| -> [u32; 8] { [va as u32, (va >> 32) as u32, count, out_at as u32, entry, lookup, 0, 0] };
+        let stamp = self.now as u32;
+        let consts = |va: u64, count: u32, out_at: u64, entry: u32, lookup: u32| -> [u32; 8] { [va as u32, (va >> 32) as u32, count, out_at as u32, entry, lookup, stamp, 0] };
         // SAFETY: our list, recording; our root signature and pipelines; addresses of our buffers and the caller's.
         unsafe {
             // What the title's builder wrote is there for what reads it now.
@@ -635,6 +813,7 @@ impl Native {
                 // (The passes' other two views are not read by this one, but a root view must be set.)
                 list.SetComputeRootShaderResourceView(4, at.directory);
                 list.SetComputeRootUnorderedAccessView(5, self.table.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(6, self.marks.GetGPUVirtualAddress());
                 for j in &jobs {
                     let c = consts(j.va, j.leaves, j.vertices_at, 0, 0);
                     list.SetComputeRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
@@ -674,9 +853,13 @@ impl Native {
                 list.SetPipelineState(&self.instances);
                 list.SetComputeRootShaderResourceView(4, lookup.0);
                 list.SetComputeRootUnorderedAccessView(5, self.table.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(6, self.marks.GetGPUVirtualAddress());
                 for j in &top_jobs {
                     let t = self.tops.get_mut(&j.va).expect("made above");
                     t.built = now;
+                    if asked.contains(&j.va) {
+                        t.asked = now;
+                    }
                     let descs_va = t.descs.GetGPUVirtualAddress();
                     // (Every instance the structure has room for: the title's
                     // structure may have more instance nodes than it said, and
@@ -699,6 +882,20 @@ impl Native {
                     list.ResourceBarrier(&[uav_barrier(), transition(&t.descs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
                     self.stats.tops += 1;
                 }
+                // Every now and then: the marks copied out for a later call to
+                // read, and their second part cleared.
+                if self.pending.is_none()
+                    && now >= self.looked + LOOK
+                    && let Ok(back) = committed(&self.device, D3D12_HEAP_TYPE_READBACK, MARK_BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)
+                {
+                    list.ResourceBarrier(&[uav_barrier(), transition(&self.marks, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyBufferRegion(&back, 0, &self.marks, 0, MARK_BYTES);
+                    list.ResourceBarrier(&[transition(&self.marks, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyBufferRegion(&self.marks, 4 * u64::from(MARKS), &self.zeros, 0, 8 * u64::from(MISSING));
+                    list.ResourceBarrier(&[transition(&self.marks, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    self.pending = Some((back, now));
+                    self.looked = now;
+                }
             }
         }
         out
@@ -712,8 +909,11 @@ impl Native {
             // SAFETY: our resource.
             return Ok((unsafe { r.GetGPUVirtualAddress() }, *n));
         }
-        let words = crate::rtpc::gpu_table(self.bottoms.iter().map(|(va, b)| (*va, b.va)));
-        let n = (words.len() / 4) as u32;
+        // Sorted by title address: its two dwords, the PC address's two, the bottom level's mark.
+        let mut rows: Vec<(u64, u64, u32)> = self.bottoms.iter().map(|(va, b)| (*va, b.va, b.id)).collect();
+        rows.sort_unstable();
+        let words: Vec<u32> = rows.iter().flat_map(|&(c, p, id)| [c as u32, (c >> 32) as u32, p as u32, (p >> 32) as u32, id, 0]).collect();
+        let n = rows.len() as u32;
         let r = committed(&self.device, D3D12_HEAP_TYPE_UPLOAD, (words.len() as u64 * 4).max(256), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         let mut p = std::ptr::null_mut();
         // SAFETY: an upload buffer of at least this size.
@@ -735,7 +935,8 @@ impl Native {
 fn top_inputs(instances: u32, descs: u64) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        // (Built anew whenever the title builds its own, every frame.)
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
         NumDescs: instances,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: descs },
@@ -928,11 +1129,13 @@ fn record_here(host: &crate::host::HostList, items: &[Item]) -> Option<bool> {
         if frame % 600 == 0 {
             let s = game.native.stats;
             tracing::info!(
-                "native ray tracing: {} bottom levels built, {} refitted, {} top levels built, {} turned down so far; {} MB of PC structures in {} MB of pools",
+                "native ray tracing: {} bottom levels built, {} refitted, {} top levels built, {} turned down, {} given up (no top level named them), {} of those made again so far; {} MB of PC structures in {} MB of pools",
                 s.bottoms,
                 s.refits,
                 s.tops,
                 s.refused,
+                s.given_up,
+                s.made_again,
                 s.structure_bytes >> 20,
                 s.pool_bytes >> 20
             );

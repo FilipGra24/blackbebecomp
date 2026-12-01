@@ -428,4 +428,41 @@ fn the_title_s_structures_become_pc_structures_on_the_card() {
     let hits = trace(&rig, &tr, native.top_at(0), &origins);
     check(&hits, 1.0, "refitted");
     println!("after the title's refit: the same hits one unit nearer; stats {:?}", native.stats);
+
+    // A bottom level top levels keep naming is kept: the title builds its
+    // top level every frame, the bottom level once.
+    let mut frames = |native: &mut Native, n: u32| {
+        for _ in 0..n {
+            native.tick(16);
+            let out = rig.run(|l| {
+                // SAFETY: an open list.
+                unsafe { l.SetDescriptorHeaps(&[Some(heap.clone())]) };
+                native.record(l, &at, &[Item::Top { va: TOP, instances: 2 }])
+            });
+            assert!(out.refused.is_empty(), "{:?}", out.refused);
+        }
+    };
+    frames(&mut native, 500);
+    assert_eq!((native.stats.given_up, native.bottom_at(BOTTOM)), (0, before), "named every frame: kept");
+    check(&trace(&rig, &tr, native.top_at(0), &origins), 1.0, "500 frames on");
+    // The title's top level names it no more (its instances are of nothing):
+    // the PC's bottom level is given up, and its memory with it.
+    let mut away = structures(1.0);
+    for node in [256usize, 384] {
+        away.0[node + 60..node + 64].fill(0);
+    }
+    fill(&away);
+    let held = native.stats.structure_bytes;
+    frames(&mut native, 500);
+    assert_eq!((native.stats.given_up, native.bottom_at(BOTTOM)), (1, None), "named by nothing for 500 frames: given up");
+    assert!(native.stats.structure_bytes < held, "{} of {held} bytes still held", native.stats.structure_bytes);
+    assert!(trace(&rig, &tr, native.top_at(0), &origins).iter().all(|h| h.status == 0), "a top level of nothing: no hits");
+    // Named again, with no build of it by the title: made again of what is
+    // in title memory, and met by the same rays.
+    fill(&moved);
+    frames(&mut native, 120);
+    assert_eq!(native.stats.made_again, 1, "{:?}", native.stats);
+    assert!(native.bottom_at(BOTTOM).is_some());
+    check(&trace(&rig, &tr, native.top_at(0), &origins), 1.0, "made again");
+    println!("kept while named (500 frames), given up when named by nothing ({} -> {} bytes), made again when named: stats {:?}", held, native.stats.structure_bytes, native.stats);
 }

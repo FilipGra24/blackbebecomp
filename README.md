@@ -35,12 +35,16 @@ contributors. Thank you.
     take 3.4 ms of the card's time against 33 ms in a good run of the old path and 190 ms in a bad
     one. In that frame the old path gave back a few hundred real hits (most rays ran into the
     walk's step limit); the new one gives about 36,000. The picture is whole.
-  - In the first play session the lighting is clearly better. **The frame rate is lower for now:**
-    1.3 to 4.5 frames a second where the default path has 9 to 11. Two known causes: the PC
-    structures are not given up yet when the title drops its own (2.1 GB of the card's memory after
-    4.5 minutes of play), and they are rebuilt more often than needed (21 to 92 ms of the card's
-    time a frame). That session ended after 13.6 minutes with the card lost: the PC structures
-    had grown to 5.6 GB. Both are next. Until they are fixed, play long sessions with `--set VICTORY_RT_NATIVE=0`.
+  - In play the lighting is clearly better. A first session lost the card after 13.6 minutes:
+    the PC structures were never given up and had grown to 5.6 GB. Since then a PC structure that
+    no top level names for 300 frames is given up (and made again if one is named after all): a
+    20-minute session ran without an error, the structures stayed near 630 MB, and making them
+    takes 2 to 6 ms of the card's time a frame (it was 21 to 92).
+  - **The frame rate is still low in long sessions:** 8 to 13 frames a second in the first minute,
+    2 to 7 after it. Measured cause: the card's memory. Windows counts 12.4 to 14.7 GB in use
+    against a budget of about 10 GB on this 12 GB card, and over the budget every pass on the
+    card runs several times slower. Bringing that under the budget is the next work.
+    `play --set VICTORY_RT_NATIVE=0` plays with the old path.
   - The first start after this update translates the shaders again (`victory warm` does it
     ahead: about 12 minutes here from a filled pipeline library).
 - *The title's memory on the card.* The copies of title memory that draws read take card memory
