@@ -48,8 +48,11 @@ contributors. Thank you.
     counts are about as slow a little over the budget as far over it, so that alone is not the
     cause. Not known yet what is; the same kind of frame replayed offline takes about 80 ms.
     `play --set VICTORY_RT_NATIVE=0` plays with the old path.
-  - The first start after this update translates the shaders again (`victory warm` does it
-    ahead: about 12 minutes here from a filled pipeline library).
+  - The first start after this update translates the shaders again. `Build-Shaders.cmd` (in this
+    folder; it runs `victory warm` with the options you play with) makes every shader and pipeline
+    ahead: about 20 minutes the first time for all of about 83,500, about 12 minutes here from a
+    filled pipeline library, a few minutes with `--used`. Run it with the same `victory.exe`, in
+    the same folder, that you play with: the graphics driver keeps its cache by the program's path.
 - *The title's memory on the card.* The copies of title memory that draws read take card memory
   only for the 64 KiB pieces in use and are sent from the title's memory without a second copy in
   RAM (`VICTORY_WINDOWS_SPARSE`, `VICTORY_WINDOWS_DIRECT`, both on; `=0` turns each off): what the
